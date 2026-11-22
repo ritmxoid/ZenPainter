@@ -194,7 +194,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['apple-touch-icon.png', 'icon.svg'],
+        includeAssets: ['apple-touch-icon.png', 'icon.svg', 'robots.txt', 'sitemap.xml', 'llms.txt'],
         manifest: {
           id: '/',
           name: 'ZenPainter',
@@ -231,7 +231,7 @@ export default defineConfig(() => {
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/backup\.zip/],
+          navigateFallbackDenylist: [/^\/backup\.zip/, /^\/(?:robots\.txt|sitemap\.xml|llms\.txt)$/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

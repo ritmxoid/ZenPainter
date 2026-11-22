@@ -321,8 +321,8 @@ export function updateObjectEditableVertex(
       opacity: typeof obj.opacity === 'number' ? obj.opacity : 1,
       strokeUniform: true,
       strokeLineJoin: 'round',
-      originX: 'left',
-      originY: 'top',
+      originX: 'center',
+      originY: 'center',
       baseLocalPoints: verts.map((p) => ({ x: p.x, y: p.y })),
       cornerRoundRatio: savedRatio,
       selectable: true,
@@ -378,8 +378,8 @@ export function updateObjectEditableVertex(
       flipY: false,
       skewX: 0,
       skewY: 0,
-      originX: 'left',
-      originY: 'top',
+      originX: 'center',
+      originY: 'center',
       dirty: true,
     });
     if (typeof obj._setPositionDimensions === 'function') {
@@ -398,6 +398,7 @@ export function updateObjectEditableVertex(
     if (obj.fillMeta?.mode === 'photo') {
       refreshObjectPhotoFill(obj, fc);
     }
+    obj.set({ dirty: true });
     obj.setCoords();
     return obj;
   }

@@ -508,8 +508,9 @@ export default function App() {
     lastWorld: Point2D;
   } | null>(null);
 
-  // Clipboard internal object clone ref
+  // Clipboard internal object clone refs
   const clipboardJsonRef = useRef<any[] | null>(null);
+  const clipboardCopyTokenRef = useRef<string | null>(null);
 
   // Spacebar / pan / pinch refs
   const spacePressedRef = useRef(false);
@@ -1114,6 +1115,16 @@ export default function App() {
     [pushHistory]
   );
 
+  // Sync document lang & canonical / og:url for SPA SEO
+  useEffect(() => {
+    document.documentElement.lang = lang;
+    const canonicalUrl = `${window.location.origin}${window.location.pathname}`;
+    const canonicalEl = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    if (canonicalEl) canonicalEl.href = canonicalUrl;
+    const ogUrlEl = document.querySelector<HTMLMetaElement>('meta[property="og:url"]');
+    if (ogUrlEl) ogUrlEl.content = canonicalUrl;
+  }, [lang]);
+
   // Initialize Fabric Canvas & Listeners once
   useEffect(() => {
     const fabric = getFabric();
@@ -1298,8 +1309,12 @@ export default function App() {
           snappedAngle = nearest % 360;
           snapped = true;
         }
-        target.set('angle', snappedAngle);
         const center = target.getCenterPoint();
+        if (snapped) {
+          target.set('angle', snappedAngle);
+          target.setPositionByOrigin(center, 'center', 'center');
+          target.setCoords();
+        }
         const vpt = fc.viewportTransform || [1, 0, 0, 1, 0, 0];
         const sc = fabric.util.transformPoint(new fabric.Point(center.x, center.y), vpt);
         rotatingAngleHudRef.current = {
@@ -3416,17 +3431,97 @@ export default function App() {
 
   // Keyboard shortcuts (Ctrl+A, Ctrl+Z, Ctrl+Y, Delete, Space Pan, Ctrl+C / Ctrl+V)
   useEffect(() => {
+    const isDomInputTarget = (target: HTMLElement | null) =>
+      Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+      );
+
+    const pasteInternalClipboard = () => {
+      const fc = fabricRef.current;
+      const fabric = getFabric();
+      if (!fc || !fabric || !clipboardJsonRef.current || clipboardJsonRef.current.length === 0) {
+        return false;
+      }
+      fabric.util.enlivenObjects(clipboardJsonRef.current, (enlivened: any[]) => {
+        if (!enlivened || enlivened.length === 0) return;
+        fc.discardActiveObject();
+        enlivened.forEach((o) => {
+          o.set({ left: (o.left || 0) + 24, top: (o.top || 0) + 24 });
+          rehydrateArtisticBrushObject(o);
+          fc.add(o);
+        });
+        setActiveMode('select');
+        if (enlivened.length === 1) {
+          fc.setActiveObject(enlivened[0]);
+        } else {
+          const sel = new fabric.ActiveSelection(enlivened, { canvas: fc });
+          fc.setActiveObject(sel);
+        }
+        refreshSelectionInfo();
+        fc.requestRenderAll();
+        pushHistory();
+        showToast(t('pastedToast'));
+      });
+      return true;
+    };
+
+    const pastePlainTextToCanvas = (rawText: string) => {
+      const fc = fabricRef.current;
+      const fabric = getFabric();
+      if (!fc || !fabric) return false;
+      const normalized = rawText.replace(/\r\n/g, '\n').trim();
+      if (!normalized) return false;
+
+      const vpt = fc.viewportTransform || [1, 0, 0, 1, 0, 0];
+      const zoom = fc.getZoom() || 1;
+      const cx = (window.innerWidth / 2 - vpt[4]) / zoom;
+      const cy = (window.innerHeight / 2 - vpt[5]) / zoom;
+      const textColor = isBackgroundDark(bgConfigRef.current) ? '#FFFFFF' : '#0F172A';
+      const fontSize = Math.max(18, Math.min(72, Math.round(36 / Math.max(0.25, zoom))));
+      const longestLine = Math.max(...normalized.split('\n').map((line) => line.length));
+
+      const commonOpts = {
+        left: cx,
+        top: cy,
+        originX: 'center',
+        originY: 'center',
+        fill: textColor,
+        fontFamily: 'Montserrat',
+        fontSize,
+        cornerColor: '#2563EB',
+        borderColor: '#2563EB',
+      };
+
+      const textObj =
+        longestLine > 60 || normalized.length > 90
+          ? new fabric.Textbox(normalized, {
+              ...commonOpts,
+              width: Math.max(220 / zoom, Math.min(540 / zoom, (window.innerWidth * 0.72) / zoom)),
+            })
+          : new fabric.IText(normalized, commonOpts);
+
+      fc.discardActiveObject();
+      fc.add(textObj);
+      setActivePopover(null);
+      setActiveMode('select');
+      fc.setActiveObject(textObj);
+      refreshSelectionInfo();
+      fc.requestRenderAll();
+      pushHistory();
+      showToast(t('pastedToast'));
+      trackFunction('paste_text', 'text', { length: normalized.length });
+      return true;
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      const isEditingInput =
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable);
       const fc = fabricRef.current;
       const activeObj = fc?.getActiveObject();
-      if (isEditingInput || activeObj?.isEditing) return;
+      if (isDomInputTarget(target) || activeObj?.isEditing) return;
 
       if (e.code === 'Space') {
         spacePressedRef.current = true;
@@ -3463,29 +3558,7 @@ export default function App() {
               ? activeObj._objects
               : [activeObj];
           clipboardJsonRef.current = objs.map((o: any) => o.toObject(CUSTOM_FABRIC_PROPS));
-        }
-        return;
-      }
-
-      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'v' || e.code === 'KeyV')) {
-        if (clipboardJsonRef.current && clipboardJsonRef.current.length > 0 && fc) {
-          const fabric = getFabric();
-          fabric.util.enlivenObjects(clipboardJsonRef.current, (enlivened: any[]) => {
-            if (!enlivened || enlivened.length === 0) return;
-            fc.discardActiveObject();
-            enlivened.forEach((o) => {
-              o.set({ left: (o.left || 0) + 24, top: (o.top || 0) + 24 });
-              rehydrateArtisticBrushObject(o);
-              fc.add(o);
-            });
-            if (enlivened.length === 1) {
-              fc.setActiveObject(enlivened[0]);
-            }
-            refreshSelectionInfo();
-            fc.requestRenderAll();
-            pushHistory();
-            showToast(t('pastedToast'));
-          });
+          clipboardCopyTokenRef.current = `zp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         }
         return;
       }
@@ -3508,33 +3581,85 @@ export default function App() {
       }
     };
 
+    const onCopy = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const fc = fabricRef.current;
+      const activeObj = fc?.getActiveObject();
+      if (isDomInputTarget(target) || activeObj?.isEditing || !activeObj) return;
+
+      const objs =
+        activeObj.type === 'activeSelection' && Array.isArray(activeObj._objects)
+          ? activeObj._objects
+          : [activeObj];
+      clipboardJsonRef.current = objs.map((o: any) => o.toObject(CUSTOM_FABRIC_PROPS));
+      const token = `zp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      clipboardCopyTokenRef.current = token;
+
+      if (e.clipboardData) {
+        e.preventDefault();
+        e.clipboardData.setData('application/x-zenpainter-objects', '1');
+        e.clipboardData.setData('text/html', `<span data-zenpainter-copy="${token}"></span>`);
+        if (objs.length === 1 && typeof objs[0].text === 'string') {
+          e.clipboardData.setData('text/plain', objs[0].text);
+        }
+      }
+    };
+
     const onPaste = (e: ClipboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-      const items = e.clipboardData?.items;
-      if (!items) return;
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        if (item.type.startsWith('image/')) {
-          const file = item.getAsFile();
-          if (file) {
-            e.preventDefault();
-            void downscaleImageFileToDataUrl(file).then((url) => {
-              handleAddImageDataUrl(url);
-              showToast(t('pastedToast'));
-            });
-            return;
+      const fc = fabricRef.current;
+      if (isDomInputTarget(target) || fc?.getActiveObject()?.isEditing) return;
+
+      const cd = e.clipboardData;
+      const types = cd?.types ? Array.from(cd.types) : [];
+      const token = clipboardCopyTokenRef.current;
+      const html = types.includes('text/html') ? cd?.getData('text/html') || '' : '';
+      const hasInternalMarker =
+        types.includes('application/x-zenpainter-objects') ||
+        Boolean(token && html.includes(`data-zenpainter-copy="${token}"`));
+
+      if (hasInternalMarker && pasteInternalClipboard()) {
+        e.preventDefault();
+        return;
+      }
+
+      const items = cd?.items;
+      if (items) {
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          if (item.type.startsWith('image/')) {
+            const file = item.getAsFile();
+            if (file) {
+              e.preventDefault();
+              void downscaleImageFileToDataUrl(file).then((url) => {
+                handleAddImageDataUrl(url);
+                showToast(t('pastedToast'));
+              });
+              return;
+            }
           }
         }
+      }
+
+      const plainText = cd?.getData('text/plain') || '';
+      if (plainText.trim().length > 0 && pastePlainTextToCanvas(plainText)) {
+        e.preventDefault();
+        return;
+      }
+
+      if (types.length === 0 && pasteInternalClipboard()) {
+        e.preventDefault();
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('copy', onCopy);
     window.addEventListener('paste', onPaste);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('copy', onCopy);
       window.removeEventListener('paste', onPaste);
     };
   }, [
