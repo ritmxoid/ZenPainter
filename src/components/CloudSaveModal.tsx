@@ -374,7 +374,7 @@ export const CloudSaveModal: React.FC<CloudSaveModalProps> = ({
                 {t('cloudAuthPrompt')}
               </div>
 
-              <div className="p-3 rounded-xl bg-orange-600 border border-orange-500 text-white text-[11px] font-medium flex items-start gap-2 leading-snug shadow-sm">
+              <div className="p-3 rounded-xl bg-emerald-600 border border-emerald-500 text-white text-[11px] font-medium flex items-start gap-2 leading-snug shadow-sm">
                 <Clock className="w-4 h-4 shrink-0 mt-0.5 text-white" />
                 <span>{t('cloudQuotaNotice')}</span>
               </div>
@@ -496,7 +496,7 @@ export const CloudSaveModal: React.FC<CloudSaveModalProps> = ({
           ) : (
             <>
               {/* Retention & Slot Limit Banner */}
-              <div className="p-3 rounded-xl bg-orange-600 border border-orange-500 text-white text-[11px] font-medium space-y-1.5 leading-snug shadow-sm">
+              <div className="p-3 rounded-xl bg-emerald-600 border border-emerald-500 text-white text-[11px] font-medium space-y-1.5 leading-snug shadow-sm">
                 <div className="flex items-start gap-2">
                   <Clock className="w-4 h-4 shrink-0 mt-0.5 text-white" />
                   <span>{t('cloudQuotaNotice')}</span>
