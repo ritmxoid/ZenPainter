@@ -69,9 +69,11 @@ import {
   buildPolygonPoints,
   compressDataUrlToMaxBytes,
   createArrowObject,
+  createDimensionObject,
   downscaleImageFileToDataUrl,
   drawBackgroundToContext,
   exportCanvasImage,
+  extractDimensionWorldPoints,
   getArtboardWorldRect,
   getFabric,
   getObjectCornerRoundRatio,
@@ -93,7 +95,9 @@ import {
   convertObjectToClosedContour,
   detachEndpointControls,
   extractWorldPathSegmentsForEdit,
+  findCoordGridNodeSnap,
   findNearestEndpointSnap,
+  findNearestObjectVertexSnap,
   getObjectBezierControlHandles,
   getObjectEditableWorldVertices,
   getObjectWorldEndpoints,
@@ -124,6 +128,12 @@ const CUSTOM_FABRIC_PROPS = [
   'isBezierCurve',
   'isArrowGroup',
   'isArrowObject',
+  'isDimensionGroup',
+  'dimensionLocalP1',
+  'dimensionLocalP2',
+  'dimensionLocalD1',
+  'isDimensionLabel',
+  'isDimensionPlaceholder',
   'arrowVariant',
   'arrowEndpoints',
   'isPolygonMorphable',
@@ -160,6 +170,85 @@ const TEXTURED_BRUSH_TYPES: ReadonlySet<BrushType> = new Set([
 
 function isTexturedBrush(bt: BrushType): bt is Exclude<BrushPresetId, 'spray'> {
   return TEXTURED_BRUSH_TYPES.has(bt);
+}
+
+function isTextType(obj: any): boolean {
+  return Boolean(obj && (obj.type === 'i-text' || obj.type === 'textbox' || obj.type === 'text'));
+}
+
+function syncTextFontMetrics(fc: any, targetObj?: any): void {
+  const fabric = getFabric();
+  if (!fc || !fabric) return;
+  const targets = targetObj ? [targetObj] : fc.getObjects();
+  let updated = false;
+  targets.forEach((obj: any) => {
+    if (!isTextType(obj)) return;
+    const family = String(obj.fontFamily || '').replace(/['"]/g, '').trim();
+    if (family) {
+      fabric.util?.clearFabricFontCache?.(family);
+      fabric.util?.clearFabricFontCache?.(obj.fontFamily);
+    } else {
+      fabric.util?.clearFabricFontCache?.();
+    }
+    if (typeof obj.initDimensions === 'function') {
+      obj.initDimensions();
+    }
+    obj.set({ dirty: true });
+    obj.setCoords?.();
+    updated = true;
+  });
+  if (updated) {
+    fc.requestRenderAll?.();
+  }
+}
+
+function ensureTextFontLoadedAndSync(fc: any, obj: any, onSynced?: () => void): void {
+  if (!fc || !isTextType(obj)) return;
+  syncTextFontMetrics(fc, obj);
+  if (typeof document !== 'undefined' && document.fonts?.load && obj.fontFamily) {
+    const family = String(obj.fontFamily).split(',')[0].replace(/['"]/g, '').trim();
+    if (family) {
+      const weight = obj.fontWeight || 'normal';
+      const style = obj.fontStyle || 'normal';
+      const size = Math.max(12, Math.round(obj.fontSize || 36));
+      void document.fonts
+        .load(`${style} ${weight} ${size}px "${family}"`, obj.text || 'A')
+        .then(() => {
+          syncTextFontMetrics(fc, obj);
+          onSynced?.();
+        })
+        .catch(() => {
+          // ignore webfont fetch issues offline
+        });
+    }
+  }
+}
+
+const dimensionOrigRenderMap = new WeakMap<any, (ctx: CanvasRenderingContext2D) => void>();
+
+function rehydrateDimensionPlaceholderPulse(obj: any): void {
+  if (!obj || !isTextType(obj) || !obj.isDimensionPlaceholder) return;
+  if (dimensionOrigRenderMap.has(obj) || typeof obj._render !== 'function') return;
+  const origRender = obj._render as (ctx: CanvasRenderingContext2D) => void;
+  dimensionOrigRenderMap.set(obj, origRender);
+  obj._render = function patchedDimensionPlaceholderRender(
+    this: any,
+    ctx: CanvasRenderingContext2D
+  ) {
+    if (
+      this.isDimensionPlaceholder &&
+      !this.isEditing &&
+      !(this.canvas && this.canvas._isExportingCanvas)
+    ) {
+      const pulse = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(performance.now() * 0.0055));
+      ctx.save();
+      ctx.globalAlpha *= pulse;
+      origRender.call(this, ctx);
+      ctx.restore();
+      return;
+    }
+    origRender.call(this, ctx);
+  };
 }
 
 const DEFAULT_BG: BackgroundConfig = {
@@ -296,6 +385,9 @@ export default function App() {
   const [arrowVariant, setArrowVariant] = useState<ArrowVariant>('single');
   const [closedContour, setClosedContour] = useState(false);
   const [snapEnabled, setSnapEnabled] = useState(true);
+  const [coordGridEnabled, setCoordGridEnabled] = useState(false);
+  const [coordGridSize, setCoordGridSize] = useState(40);
+  const [dimensionStepHud, setDimensionStepHud] = useState<'p1' | 'p2' | 'offset' | null>(null);
   const [eraserSize, setEraserSize] = useState(24);
 
   const [bgConfig, setBgConfig] = useState<BackgroundConfig>(DEFAULT_BG);
@@ -349,6 +441,10 @@ export default function App() {
   const arrowVariantRef = useRef(arrowVariant);
   const closedContourRef = useRef(closedContour);
   const snapEnabledRef = useRef(snapEnabled);
+  const coordGridEnabledRef = useRef(coordGridEnabled);
+  const coordGridSizeRef = useRef(coordGridSize);
+  const tRef = useRef(t);
+  tRef.current = t;
   const eraserSizeRef = useRef(eraserSize);
   const bgConfigRef = useRef(bgConfig);
   const canvasSizeRef = useRef(canvasSize);
@@ -366,6 +462,8 @@ export default function App() {
   arrowVariantRef.current = arrowVariant;
   closedContourRef.current = closedContour;
   snapEnabledRef.current = snapEnabled;
+  coordGridEnabledRef.current = coordGridEnabled;
+  coordGridSizeRef.current = coordGridSize;
   eraserSizeRef.current = eraserSize;
   bgConfigRef.current = bgConfig;
   canvasSizeRef.current = canvasSize;
@@ -394,6 +492,12 @@ export default function App() {
   const contourPointsRef = useRef<Point2D[]>([]);
   contourPointsRef.current = contourPoints;
   const polylineHoverPtRef = useRef<Point2D | null>(null);
+
+  const dimensionStepRef = useRef<
+    | { step: 'p2'; p1: Point2D; hoverPt: Point2D }
+    | { step: 'offset'; p1: Point2D; p2: Point2D; offsetDist: number; awaitCommitUp: boolean }
+    | null
+  >(null);
 
   const bezierEditRef = useRef<{
     pathObj: any;
@@ -801,8 +905,14 @@ export default function App() {
       isGridRect: Boolean(primary.isGridRect),
       gridRows: primary.gridRows ?? 3,
       gridCols: primary.gridCols ?? 3,
-      isArrowMorphable: Boolean(primary.isArrowMorphable || primary.isArrowObject || primary.isArrowGroup),
+      isArrowMorphable: Boolean(
+        primary.isArrowMorphable ||
+          primary.isArrowObject ||
+          primary.isArrowGroup ||
+          primary.isDimensionGroup
+      ),
       arrowVariant: primary.arrowVariant,
+      isDimension: Boolean(primary.isDimensionGroup),
       selectionCount: isMulti ? active._objects.length : 1,
       fill: fillMeta,
       opacity,
@@ -836,7 +946,7 @@ export default function App() {
                 ? curEps.end
                 : curEps.start
               : null;
-          const match = findNearestEndpointSnap(
+          const matchObj = findNearestEndpointSnap(
             fc,
             { x: worldX, y: worldY },
             [obj],
@@ -844,8 +954,17 @@ export default function App() {
             selfOtherEnd,
             true
           );
-          const targetPt = match ? match.point : { x: worldX, y: worldY };
-          snapIndicatorRef.current = match ? match.point : null;
+          const matchGrid = coordGridEnabledRef.current
+            ? findCoordGridNodeSnap({ x: worldX, y: worldY }, coordGridSizeRef.current, zoom)
+            : null;
+          const chosen =
+            matchObj && (!matchGrid || matchObj.distance <= matchGrid.distance + 2)
+              ? matchObj.point
+              : matchGrid
+                ? matchGrid.point
+                : null;
+          const targetPt = chosen || { x: worldX, y: worldY };
+          snapIndicatorRef.current = chosen;
           updateOpenObjectEndpoint(obj, end, targetPt);
           fc.requestRenderAll();
           return true;
@@ -888,8 +1007,10 @@ export default function App() {
             };
             rehydratePhoto(obj);
             rehydrateArtisticBrushObject(obj);
+            rehydrateDimensionPlaceholderPulse(obj);
           }
         });
+        syncTextFontMetrics(fc);
         fc.discardActiveObject();
         fc.requestRenderAll();
         redrawBackground();
@@ -1061,12 +1182,22 @@ export default function App() {
     if (mode !== 'bezier' && bezierEditRef.current) {
       bezierEditRef.current = null;
     }
+    if (mode !== 'dimension') {
+      dimensionStepRef.current = null;
+      setDimensionStepHud(null);
+    } else if (!dimensionStepRef.current) {
+      setDimensionStepHud('p1');
+    }
     fc.requestRenderAll();
   }, []);
 
   useEffect(() => {
     syncFabricToolState();
   }, [activeMode, stroke, eraserSize, syncFabricToolState]);
+
+  useEffect(() => {
+    fabricRef.current?.requestRenderAll();
+  }, [coordGridEnabled, coordGridSize]);
 
   // Commit multi-segment contour / polyline points
   const commitContourPoints = useCallback(
@@ -1155,15 +1286,60 @@ export default function App() {
     redrawBackground();
     syncFabricToolState();
 
-    // Animated marching ants loop for lasso
+    // Animated marching ants loop for lasso & pulsing dimension placeholder labels
     let rafId = 0;
-    const tickLasso = () => {
+    let lastPulseTick = 0;
+    const tickLasso = (now: number) => {
       if (isDrawingLassoRef.current && lassoPointsRef.current.length > 1) {
         fc.requestRenderAll();
+      } else if (now - lastPulseTick >= 42) {
+        const hasPulsingDim = fc
+          .getObjects()
+          .some((o: any) => o && o.isDimensionPlaceholder && !o.isEditing);
+        if (hasPulsingDim) {
+          lastPulseTick = now;
+          fc.requestRenderAll();
+        }
       }
       rafId = window.requestAnimationFrame(tickLasso);
     };
     rafId = window.requestAnimationFrame(tickLasso);
+
+    // Sync Fabric font width caches as Google Fonts finish downloading
+    const onFontsReady = () => {
+      syncTextFontMetrics(fc);
+      refreshSelectionInfo();
+    };
+    if (typeof document !== 'undefined' && document.fonts) {
+      void document.fonts.ready.then(onFontsReady);
+      document.fonts.addEventListener?.('loadingdone', onFontsReady);
+    }
+
+    fc.on('text:editing:entered', (e: any) => {
+      const target = e?.target;
+      if (target?.isDimensionPlaceholder) {
+        target.isDimensionPlaceholder = false;
+        target.set({ dirty: true });
+        fc.requestRenderAll();
+      }
+    });
+    fc.on('text:changed', (e: any) => {
+      const target = e?.target;
+      if (target) {
+        if (target.isDimensionPlaceholder) {
+          target.isDimensionPlaceholder = false;
+        }
+        syncTextFontMetrics(fc, target);
+        refreshSelectionInfo();
+      }
+    });
+    fc.on('text:editing:exited', (e: any) => {
+      const target = e?.target;
+      if (target) {
+        syncTextFontMetrics(fc, target);
+        refreshSelectionInfo();
+      }
+    });
 
     // Path created from Pencil / Spray / Eraser brushes
     fc.on('path:created', (opt: any) => {
@@ -1270,25 +1446,73 @@ export default function App() {
     fc.on('object:moving', (e: any) => {
       selectedVertexRef.current = null;
       const target = e?.target;
+      const zoom = fc.getZoom() || 1;
       if (snapEnabledRef.current && isMergeableOpenLine(target)) {
         const eps = getObjectWorldEndpoints(target);
-        const zoom = fc.getZoom() || 1;
         if (eps) {
           const mStart = findNearestEndpointSnap(fc, eps.start, [target], zoom);
           const mEnd = findNearestEndpointSnap(fc, eps.end, [target], zoom);
-          const best =
+          const bestObj =
             mStart && (!mEnd || mStart.distance <= mEnd.distance) ? mStart : mEnd;
-          if (best) {
-            const matchedEnd = best === mStart ? eps.start : eps.end;
+          let bestGrid: { point: Point2D; src: Point2D; dist: number } | null = null;
+          if (coordGridEnabledRef.current) {
+            const gs = findCoordGridNodeSnap(eps.start, coordGridSizeRef.current, zoom);
+            const ge = findCoordGridNodeSnap(eps.end, coordGridSizeRef.current, zoom);
+            if (gs && (!ge || gs.distance <= ge.distance)) {
+              bestGrid = { point: gs.point, src: eps.start, dist: gs.distance };
+            } else if (ge) {
+              bestGrid = { point: ge.point, src: eps.end, dist: ge.distance };
+            }
+          }
+          if (bestObj && (!bestGrid || bestObj.distance <= bestGrid.dist + 2)) {
+            const matchedEnd = bestObj === mStart ? eps.start : eps.end;
             target.set({
-              left: (target.left || 0) + (best.point.x - matchedEnd.x),
-              top: (target.top || 0) + (best.point.y - matchedEnd.y),
+              left: (target.left || 0) + (bestObj.point.x - matchedEnd.x),
+              top: (target.top || 0) + (bestObj.point.y - matchedEnd.y),
             });
             target.setCoords();
-            snapIndicatorRef.current = best.point;
+            snapIndicatorRef.current = bestObj.point;
+          } else if (bestGrid) {
+            target.set({
+              left: (target.left || 0) + (bestGrid.point.x - bestGrid.src.x),
+              top: (target.top || 0) + (bestGrid.point.y - bestGrid.src.y),
+            });
+            target.setCoords();
+            snapIndicatorRef.current = bestGrid.point;
           } else {
             snapIndicatorRef.current = null;
           }
+        }
+      } else if (coordGridEnabledRef.current && target) {
+        const candidatePts: Point2D[] = [];
+        if (isObjectVertexEditable(target)) {
+          candidatePts.push(...getObjectEditableWorldVertices(target));
+        } else if (isObjectCornerRoundable(target)) {
+          candidatePts.push(...getObjectCornerWorldVertices(target));
+        } else if (target.isDimensionGroup) {
+          const dimPts = extractDimensionWorldPoints(target);
+          if (dimPts) candidatePts.push(dimPts.p1, dimPts.p2);
+        }
+        if (candidatePts.length === 0) {
+          const c = target.getCenterPoint?.();
+          if (c) candidatePts.push({ x: c.x, y: c.y });
+        }
+        let bestGrid: { point: Point2D; src: Point2D; dist: number } | null = null;
+        for (const pt of candidatePts) {
+          const g = findCoordGridNodeSnap(pt, coordGridSizeRef.current, zoom);
+          if (g && (!bestGrid || g.distance < bestGrid.dist)) {
+            bestGrid = { point: g.point, src: pt, dist: g.distance };
+          }
+        }
+        if (bestGrid) {
+          target.set({
+            left: (target.left || 0) + (bestGrid.point.x - bestGrid.src.x),
+            top: (target.top || 0) + (bestGrid.point.y - bestGrid.src.y),
+          });
+          target.setCoords();
+          snapIndicatorRef.current = bestGrid.point;
+        } else {
+          snapIndicatorRef.current = null;
         }
       } else {
         snapIndicatorRef.current = null;
@@ -1344,12 +1568,224 @@ export default function App() {
       }
     });
 
-    // Overlay rendering (Lasso, Bezier handles, Contour/Polyline preview, Corner nodes, Snap indicator, Rotation HUD)
+    // Overlay rendering (Coordinate Grid, Lasso, Bezier handles, Contour/Polyline, Dimension preview, Corner nodes, Snap indicator, Rotation HUD)
     fc.on('after:render', () => {
+      if ((fc as any)._isExportingCanvas) return;
       const ctx = fc.getContext();
       if (!ctx) return;
       const vpt = fc.viewportTransform || [1, 0, 0, 1, 0, 0];
       const retina = fc.getRetinaScaling ? fc.getRetinaScaling() : 1;
+
+      // Semi-transparent interactive Coordinate Snap Grid overlay
+      if (coordGridEnabledRef.current) {
+        const vw = fc.getWidth() || window.innerWidth;
+        const vh = fc.getHeight() || window.innerHeight;
+        const zoom = Math.max(0.05, vpt[0] || 1);
+        const step = Math.max(10, Math.min(100, coordGridSizeRef.current || 40));
+        const inv = fabric.util.invertTransform(vpt);
+        const topLeftW = fabric.util.transformPoint(new fabric.Point(0, 0), inv);
+        const botRightW = fabric.util.transformPoint(new fabric.Point(vw, vh), inv);
+        const visualStep = step * zoom;
+        const drawStep = visualStep < 7 ? step * Math.ceil(7 / visualStep) : step;
+        const startX = Math.floor(Math.min(topLeftW.x, botRightW.x) / drawStep) * drawStep;
+        const endX = Math.ceil(Math.max(topLeftW.x, botRightW.x) / drawStep) * drawStep;
+        const startY = Math.floor(Math.min(topLeftW.y, botRightW.y) / drawStep) * drawStep;
+        const endY = Math.ceil(Math.max(topLeftW.y, botRightW.y) / drawStep) * drawStep;
+        const darkBg = isBackgroundDark(bgConfigRef.current);
+
+        ctx.save();
+        ctx.setTransform(retina, 0, 0, retina, 0, 0);
+        ctx.lineWidth = 1;
+
+        // Minor lines
+        ctx.strokeStyle = darkBg
+          ? 'rgba(96, 165, 250, 0.16)'
+          : 'rgba(37, 99, 235, 0.14)';
+        ctx.beginPath();
+        for (let wx = startX; wx <= endX; wx += drawStep) {
+          const sx = Math.round(wx * zoom + vpt[4]) + 0.5;
+          ctx.moveTo(sx, 0);
+          ctx.lineTo(sx, vh);
+        }
+        for (let wy = startY; wy <= endY; wy += drawStep) {
+          const sy = Math.round(wy * zoom + vpt[5]) + 0.5;
+          ctx.moveTo(0, sy);
+          ctx.lineTo(vw, sy);
+        }
+        ctx.stroke();
+
+        // Major lines every 5 cells
+        const majorWorld = drawStep * 5;
+        const mStartX = Math.floor(startX / majorWorld) * majorWorld;
+        const mStartY = Math.floor(startY / majorWorld) * majorWorld;
+        ctx.strokeStyle = darkBg
+          ? 'rgba(96, 165, 250, 0.30)'
+          : 'rgba(37, 99, 235, 0.25)';
+        ctx.beginPath();
+        for (let wx = mStartX; wx <= endX; wx += majorWorld) {
+          const sx = Math.round(wx * zoom + vpt[4]) + 0.5;
+          ctx.moveTo(sx, 0);
+          ctx.lineTo(sx, vh);
+        }
+        for (let wy = mStartY; wy <= endY; wy += majorWorld) {
+          const sy = Math.round(wy * zoom + vpt[5]) + 0.5;
+          ctx.moveTo(0, sy);
+          ctx.lineTo(vw, sy);
+        }
+        ctx.stroke();
+
+        // Subtle intersection node dots when cells aren't densely zoomed out
+        if (drawStep * zoom >= 14) {
+          ctx.fillStyle = darkBg
+            ? 'rgba(147, 197, 253, 0.32)'
+            : 'rgba(37, 99, 235, 0.28)';
+          for (let wx = startX; wx <= endX; wx += drawStep) {
+            const sx = wx * zoom + vpt[4];
+            for (let wy = startY; wy <= endY; wy += drawStep) {
+              const sy = wy * zoom + vpt[5];
+              ctx.fillRect(Math.round(sx) - 1, Math.round(sy) - 1, 2, 2);
+            }
+          }
+        }
+        ctx.restore();
+      }
+
+      // Pulsing dashed prompt box around unedited default "Размер" dimension labels
+      const pulseNow = 0.32 + 0.55 * (0.5 + 0.5 * Math.sin(performance.now() * 0.0055));
+      const placeholderTexts = fc
+        .getObjects()
+        .filter((o: any) => o && o.isDimensionPlaceholder && !o.isEditing);
+      if (placeholderTexts.length > 0) {
+        ctx.save();
+        ctx.setTransform(retina, 0, 0, retina, 0, 0);
+        placeholderTexts.forEach((lbl: any) => {
+          const br = lbl.getBoundingRect(false, true);
+          if (!br) return;
+          ctx.strokeStyle = `rgba(37, 99, 235, ${pulseNow.toFixed(2)})`;
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.roundRect(br.left - 5, br.top - 3, br.width + 10, br.height + 6, 5);
+          ctx.stroke();
+        });
+        ctx.restore();
+      }
+
+      // Live 3-step Dimension Line placement preview
+      if (activeModeRef.current === 'dimension' && dimensionStepRef.current) {
+        const dsDim = dimensionStepRef.current;
+        const stColor = strokeRef.current.color || '#0F172A';
+        ctx.save();
+        ctx.setTransform(retina, 0, 0, retina, 0, 0);
+
+        if (dsDim.step === 'p2') {
+          const sp1 = fabric.util.transformPoint(new fabric.Point(dsDim.p1.x, dsDim.p1.y), vpt);
+          const shp = fabric.util.transformPoint(
+            new fabric.Point(dsDim.hoverPt.x, dsDim.hoverPt.y),
+            vpt
+          );
+          ctx.strokeStyle = '#2563EB';
+          ctx.lineWidth = 1.75;
+          ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          ctx.moveTo(sp1.x, sp1.y);
+          ctx.lineTo(shp.x, shp.y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          [sp1, shp].forEach((pt, idx) => {
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, idx === 0 ? 5.5 : 4.5, 0, Math.PI * 2);
+            ctx.fillStyle = idx === 0 ? '#10B981' : '#FFFFFF';
+            ctx.fill();
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = '#2563EB';
+            ctx.stroke();
+          });
+        } else if (dsDim.step === 'offset') {
+          const { p1, p2, offsetDist } = dsDim;
+          const dx = p2.x - p1.x;
+          const dy = p2.y - p1.y;
+          const len = Math.max(1, Math.hypot(dx, dy));
+          const nx = -dy / len;
+          const ny = dx / len;
+          const dir = offsetDist >= 0 ? 1 : -1;
+          const overshoot = 12;
+          const d1 = { x: p1.x + nx * offsetDist, y: p1.y + ny * offsetDist };
+          const d2 = { x: p2.x + nx * offsetDist, y: p2.y + ny * offsetDist };
+          const e1 = { x: d1.x + nx * dir * overshoot, y: d1.y + ny * dir * overshoot };
+          const e2 = { x: d2.x + nx * dir * overshoot, y: d2.y + ny * dir * overshoot };
+
+          const sp1 = fabric.util.transformPoint(new fabric.Point(p1.x, p1.y), vpt);
+          const sp2 = fabric.util.transformPoint(new fabric.Point(p2.x, p2.y), vpt);
+          const sd1 = fabric.util.transformPoint(new fabric.Point(d1.x, d1.y), vpt);
+          const sd2 = fabric.util.transformPoint(new fabric.Point(d2.x, d2.y), vpt);
+          const se1 = fabric.util.transformPoint(new fabric.Point(e1.x, e1.y), vpt);
+          const se2 = fabric.util.transformPoint(new fabric.Point(e2.x, e2.y), vpt);
+
+          // Reference dashed baseline P1-P2
+          ctx.strokeStyle = 'rgba(37, 99, 235, 0.35)';
+          ctx.lineWidth = 1.25;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(sp1.x, sp1.y);
+          ctx.lineTo(sp2.x, sp2.y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Witness lines & main dimension bar preview
+          ctx.strokeStyle = stColor;
+          ctx.lineWidth = Math.max(1.5, Math.min(4, strokeRef.current.width));
+          ctx.beginPath();
+          ctx.moveTo(sp1.x, sp1.y);
+          ctx.lineTo(se1.x, se1.y);
+          ctx.moveTo(sp2.x, sp2.y);
+          ctx.lineTo(se2.x, se2.y);
+          ctx.moveTo(sd1.x, sd1.y);
+          ctx.lineTo(sd2.x, sd2.y);
+          ctx.stroke();
+
+          // Preview arrowhead triangles on ends
+          const ux = sd2.x - sd1.x;
+          const uy = sd2.y - sd1.y;
+          const sLen = Math.max(1, Math.hypot(ux, uy));
+          const tux = ux / sLen;
+          const tuy = uy / sLen;
+          const pnx = -tuy;
+          const pny = tux;
+          const hl = 11;
+          const hw = 4.8;
+          const drawHead = (tip: { x: number; y: number }, backDir: number) => {
+            ctx.beginPath();
+            ctx.moveTo(tip.x, tip.y);
+            ctx.lineTo(tip.x + tux * hl * backDir + pnx * hw, tip.y + tuy * hl * backDir + pny * hw);
+            ctx.lineTo(tip.x + tux * hl * backDir - pnx * hw, tip.y + tuy * hl * backDir - pny * hw);
+            ctx.closePath();
+            ctx.fillStyle = stColor;
+            ctx.fill();
+          };
+          drawHead(sd2, -1);
+          if (
+            arrowVariantRef.current === 'double' ||
+            arrowVariantRef.current === 'openDouble' ||
+            arrowVariantRef.current === 'filledDouble'
+          ) {
+            drawHead(sd1, 1);
+          }
+
+          // Preview default label caption
+          const midS = {
+            x: (sd1.x + sd2.x) / 2 + (sd2.y - sd1.y === 0 && sd2.x - sd1.x === 0 ? 0 : (-(sd2.y - sd1.y) / sLen) * dir * 16),
+            y: (sd1.y + sd2.y) / 2 + (sd2.y - sd1.y === 0 && sd2.x - sd1.x === 0 ? -16 : ((sd2.x - sd1.x) / sLen) * dir * 16),
+          };
+          ctx.font = '600 13px Montserrat, sans-serif';
+          ctx.fillStyle = '#2563EB';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(tRef.current('dimensionDefaultLabel'), midS.x, midS.y);
+        }
+        ctx.restore();
+      }
 
       if (isDrawingLassoRef.current && lassoPointsRef.current.length > 1) {
         drawLassoOverlayOnContext(ctx, lassoPointsRef.current, vpt, retina, fabric);
@@ -1664,23 +2100,111 @@ export default function App() {
         return;
       }
 
+      const resolveDrawSnapPoint = (pt: Point2D, allowEndpoint = true): Point2D => {
+        const zoom = fc.getZoom() || 1;
+        const mObj =
+          allowEndpoint && snapEnabledRef.current
+            ? findNearestEndpointSnap(fc, pt, [], zoom, null, true)
+            : null;
+        const mGrid = coordGridEnabledRef.current
+          ? findCoordGridNodeSnap(pt, coordGridSizeRef.current, zoom)
+          : null;
+        if (mObj && (!mGrid || mObj.distance <= mGrid.distance + 2)) {
+          snapIndicatorRef.current = mObj.point;
+          return mObj.point;
+        }
+        if (mGrid) {
+          snapIndicatorRef.current = mGrid.point;
+          return mGrid.point;
+        }
+        return pt;
+      };
+
+      if (mode === 'dimension') {
+        const zoom = fc.getZoom() || 1;
+        const resolveDimPoint = (pt: Point2D) => {
+          const mObj = snapEnabledRef.current
+            ? findNearestObjectVertexSnap(fc, pt, [], zoom)
+            : null;
+          const mGrid = coordGridEnabledRef.current
+            ? findCoordGridNodeSnap(pt, coordGridSizeRef.current, zoom)
+            : null;
+          if (mObj && (!mGrid || mObj.distance <= mGrid.distance + 2)) {
+            return { point: mObj.point, snapped: true };
+          }
+          if (mGrid) {
+            return { point: mGrid.point, snapped: true };
+          }
+          return { point: pt, snapped: false };
+        };
+
+        const curDim = dimensionStepRef.current;
+        if (!curDim) {
+          const snapped = resolveDimPoint({ x: worldPt.x, y: worldPt.y });
+          dimensionStepRef.current = {
+            step: 'p2',
+            p1: snapped.point,
+            hoverPt: snapped.point,
+          };
+          snapIndicatorRef.current = snapped.snapped ? snapped.point : null;
+          setDimensionStepHud('p2');
+          fc.requestRenderAll();
+          return;
+        }
+        if (curDim.step === 'p2') {
+          const snapped = resolveDimPoint({ x: worldPt.x, y: worldPt.y });
+          if (Math.hypot(snapped.point.x - curDim.p1.x, snapped.point.y - curDim.p1.y) < 4 / zoom) {
+            return;
+          }
+          dimensionStepRef.current = {
+            step: 'offset',
+            p1: curDim.p1,
+            p2: snapped.point,
+            offsetDist: 32 / zoom,
+            awaitCommitUp: false,
+          };
+          snapIndicatorRef.current = snapped.snapped ? snapped.point : null;
+          setDimensionStepHud('offset');
+          fc.requestRenderAll();
+          return;
+        }
+        if (curDim.step === 'offset') {
+          const dx = curDim.p2.x - curDim.p1.x;
+          const dy = curDim.p2.y - curDim.p1.y;
+          const len = Math.max(1, Math.hypot(dx, dy));
+          const nx = -dy / len;
+          const ny = dx / len;
+          curDim.offsetDist = (worldPt.x - curDim.p1.x) * nx + (worldPt.y - curDim.p1.y) * ny;
+          curDim.awaitCommitUp = true;
+          snapIndicatorRef.current = null;
+          fc.requestRenderAll();
+          return;
+        }
+      }
+
       if (mode === 'polyline' || (mode === 'line' && closedContourRef.current)) {
         const pts = contourPointsRef.current;
         const zoom = fc.getZoom() || 1;
         let nextPt: Point2D = { x: worldPt.x, y: worldPt.y };
-        if (snapEnabledRef.current) {
-          const snap = findNearestEndpointSnap(
-            fc,
-            nextPt,
-            [],
-            zoom,
-            pts.length >= 3 ? pts[0] : null,
-            true
-          );
-          if (snap) {
-            nextPt = snap.point;
-            snapIndicatorRef.current = snap.point;
-          }
+        const snapObj = snapEnabledRef.current
+          ? findNearestEndpointSnap(
+              fc,
+              nextPt,
+              [],
+              zoom,
+              pts.length >= 3 ? pts[0] : null,
+              true
+            )
+          : null;
+        const snapGrid = coordGridEnabledRef.current
+          ? findCoordGridNodeSnap(nextPt, coordGridSizeRef.current, zoom)
+          : null;
+        if (snapObj && (!snapGrid || snapObj.distance <= snapGrid.distance + 2)) {
+          nextPt = snapObj.point;
+          snapIndicatorRef.current = snapObj.point;
+        } else if (snapGrid) {
+          nextPt = snapGrid.point;
+          snapIndicatorRef.current = snapGrid.point;
         }
         if (pts.length >= 3) {
           const dFirst = Math.hypot(nextPt.x - pts[0].x, nextPt.y - pts[0].y);
@@ -1708,14 +2232,7 @@ export default function App() {
       const dash = getScaledDashArray(st.pattern, Math.max(1, sw));
 
       if (mode === 'line' || mode === 'bezier') {
-        let startPt = { x: worldPt.x, y: worldPt.y };
-        if (snapEnabledRef.current) {
-          const snap = findNearestEndpointSnap(fc, startPt, [], fc.getZoom() || 1, null, true);
-          if (snap) {
-            startPt = snap.point;
-            snapIndicatorRef.current = snap.point;
-          }
-        }
+        const startPt = resolveDrawSnapPoint({ x: worldPt.x, y: worldPt.y }, true);
         const line = new fabric.Line([startPt.x, startPt.y, startPt.x, startPt.y], {
           stroke: strokeRgba || applyColorOpacity(st.color, st.opacity),
           strokeColorHex: st.color,
@@ -1739,11 +2256,12 @@ export default function App() {
       }
 
       if (mode === 'arrow') {
+        const startPt = resolveDrawSnapPoint({ x: worldPt.x, y: worldPt.y }, false);
         const arrow = createArrowObject(
-          worldPt.x,
-          worldPt.y,
-          worldPt.x + 2,
-          worldPt.y,
+          startPt.x,
+          startPt.y,
+          startPt.x + 2,
+          startPt.y,
           st.color,
           sw,
           dash,
@@ -1760,14 +2278,16 @@ export default function App() {
           }
         );
         fc.add(arrow);
-        drawingShapeRef.current = { obj: arrow, startX: worldPt.x, startY: worldPt.y };
+        drawingShapeRef.current = { obj: arrow, startX: startPt.x, startY: startPt.y };
         return;
       }
 
+      const shapeStart = resolveDrawSnapPoint({ x: worldPt.x, y: worldPt.y }, false);
+
       if (mode === 'ellipse') {
         const ellipse = new fabric.Ellipse({
-          left: worldPt.x,
-          top: worldPt.y,
+          left: shapeStart.x,
+          top: shapeStart.y,
           rx: 1,
           ry: 1,
           fill: buildFillValue(fl, 10, 10),
@@ -1788,7 +2308,7 @@ export default function App() {
           borderColor: '#2563EB',
         });
         fc.add(ellipse);
-        drawingShapeRef.current = { obj: ellipse, startX: worldPt.x, startY: worldPt.y };
+        drawingShapeRef.current = { obj: ellipse, startX: shapeStart.x, startY: shapeStart.y };
         return;
       }
 
@@ -1796,8 +2316,8 @@ export default function App() {
         if (rectGridRef.current.enabled) {
           const grp = createGridRectGroup(
             fabric,
-            worldPt.x,
-            worldPt.y,
+            shapeStart.x,
+            shapeStart.y,
             10,
             10,
             rectGridRef.current.rows,
@@ -1807,11 +2327,11 @@ export default function App() {
           );
           grp.set({ selectable: false, evented: false });
           fc.add(grp);
-          drawingShapeRef.current = { obj: grp, startX: worldPt.x, startY: worldPt.y };
+          drawingShapeRef.current = { obj: grp, startX: shapeStart.x, startY: shapeStart.y };
         } else {
           const rect = new fabric.Rect({
-            left: worldPt.x,
-            top: worldPt.y,
+            left: shapeStart.x,
+            top: shapeStart.y,
             width: 1,
             height: 1,
             fill: buildFillValue(fl, 10, 10),
@@ -1832,15 +2352,15 @@ export default function App() {
             borderColor: '#2563EB',
           });
           fc.add(rect);
-          drawingShapeRef.current = { obj: rect, startX: worldPt.x, startY: worldPt.y };
+          drawingShapeRef.current = { obj: rect, startX: shapeStart.x, startY: shapeStart.y };
         }
         return;
       }
 
       if (mode === 'triangle') {
         const tri = new fabric.Triangle({
-          left: worldPt.x,
-          top: worldPt.y,
+          left: shapeStart.x,
+          top: shapeStart.y,
           width: 1,
           height: 1,
           fill: buildFillValue(fl, 10, 10),
@@ -1861,15 +2381,15 @@ export default function App() {
           borderColor: '#2563EB',
         });
         fc.add(tri);
-        drawingShapeRef.current = { obj: tri, startX: worldPt.x, startY: worldPt.y };
+        drawingShapeRef.current = { obj: tri, startX: shapeStart.x, startY: shapeStart.y };
         return;
       }
 
       if (mode === 'star') {
         const pts = buildPolygonPoints(polygonVariantRef.current, 0, 0, 1, 1);
         const poly = new fabric.Polygon(pts, {
-          left: worldPt.x,
-          top: worldPt.y,
+          left: shapeStart.x,
+          top: shapeStart.y,
           fill: buildFillValue(fl, 10, 10),
           fillMeta: { ...fl },
           stroke: strokeRgba,
@@ -1891,7 +2411,7 @@ export default function App() {
           borderColor: '#2563EB',
         });
         fc.add(poly);
-        drawingShapeRef.current = { obj: poly, startX: worldPt.x, startY: worldPt.y };
+        drawingShapeRef.current = { obj: poly, startX: shapeStart.x, startY: shapeStart.y };
       }
     });
 
@@ -1911,6 +2431,42 @@ export default function App() {
       const mode = activeModeRef.current;
       const worldPt = fc.getPointer(e);
 
+      if (mode === 'dimension' && dimensionStepRef.current) {
+        const dsDim = dimensionStepRef.current;
+        const zoom = fc.getZoom() || 1;
+        if (dsDim.step === 'p2') {
+          const mObj = snapEnabledRef.current
+            ? findNearestObjectVertexSnap(fc, { x: worldPt.x, y: worldPt.y }, [], zoom)
+            : null;
+          const mGrid = coordGridEnabledRef.current
+            ? findCoordGridNodeSnap({ x: worldPt.x, y: worldPt.y }, coordGridSizeRef.current, zoom)
+            : null;
+          if (mObj && (!mGrid || mObj.distance <= mGrid.distance + 2)) {
+            dsDim.hoverPt = mObj.point;
+            snapIndicatorRef.current = mObj.point;
+          } else if (mGrid) {
+            dsDim.hoverPt = mGrid.point;
+            snapIndicatorRef.current = mGrid.point;
+          } else {
+            dsDim.hoverPt = { x: worldPt.x, y: worldPt.y };
+            snapIndicatorRef.current = null;
+          }
+          fc.requestRenderAll();
+          return;
+        }
+        if (dsDim.step === 'offset') {
+          const dx = dsDim.p2.x - dsDim.p1.x;
+          const dy = dsDim.p2.y - dsDim.p1.y;
+          const len = Math.max(1, Math.hypot(dx, dy));
+          const nx = -dy / len;
+          const ny = dx / len;
+          dsDim.offsetDist = (worldPt.x - dsDim.p1.x) * nx + (worldPt.y - dsDim.p1.y) * ny;
+          snapIndicatorRef.current = null;
+          fc.requestRenderAll();
+          return;
+        }
+      }
+
       const dragHandle = bezierEditRef.current?.draggingHandle;
       if (mode === 'bezier' && dragHandle && bezierEditRef.current) {
         const edit = bezierEditRef.current;
@@ -1918,21 +2474,25 @@ export default function App() {
         let nextPt: Point2D = { x: worldPt.x, y: worldPt.y };
 
         if (dragHandle === 'p1' || dragHandle === 'p2') {
-          if (snapEnabledRef.current) {
-            const snap = findNearestEndpointSnap(
-              fc,
-              nextPt,
-              [edit.pathObj],
-              zoom,
-              dragHandle === 'p1' ? edit.p2 : edit.p1,
-              true
-            );
-            if (snap) {
-              nextPt = snap.point;
-              snapIndicatorRef.current = snap.point;
-            } else {
-              snapIndicatorRef.current = null;
-            }
+          const snapObj = snapEnabledRef.current
+            ? findNearestEndpointSnap(
+                fc,
+                nextPt,
+                [edit.pathObj],
+                zoom,
+                dragHandle === 'p1' ? edit.p2 : edit.p1,
+                true
+              )
+            : null;
+          const snapGrid = coordGridEnabledRef.current
+            ? findCoordGridNodeSnap(nextPt, coordGridSizeRef.current, zoom)
+            : null;
+          if (snapObj && (!snapGrid || snapObj.distance <= snapGrid.distance + 2)) {
+            nextPt = snapObj.point;
+            snapIndicatorRef.current = snapObj.point;
+          } else if (snapGrid) {
+            nextPt = snapGrid.point;
+            snapIndicatorRef.current = snapGrid.point;
           } else {
             snapIndicatorRef.current = null;
           }
@@ -2007,21 +2567,25 @@ export default function App() {
         const pts = contourPointsRef.current;
         const zoom = fc.getZoom() || 1;
         let hoverPt: Point2D = { x: worldPt.x, y: worldPt.y };
-        if (snapEnabledRef.current) {
-          const snap = findNearestEndpointSnap(
-            fc,
-            hoverPt,
-            [],
-            zoom,
-            pts.length >= 3 ? pts[0] : null,
-            true
-          );
-          if (snap) {
-            hoverPt = snap.point;
-            snapIndicatorRef.current = snap.point;
-          } else {
-            snapIndicatorRef.current = null;
-          }
+        const snapObj = snapEnabledRef.current
+          ? findNearestEndpointSnap(
+              fc,
+              hoverPt,
+              [],
+              zoom,
+              pts.length >= 3 ? pts[0] : null,
+              true
+            )
+          : null;
+        const snapGrid = coordGridEnabledRef.current
+          ? findCoordGridNodeSnap(hoverPt, coordGridSizeRef.current, zoom)
+          : null;
+        if (snapObj && (!snapGrid || snapObj.distance <= snapGrid.distance + 2)) {
+          hoverPt = snapObj.point;
+          snapIndicatorRef.current = snapObj.point;
+        } else if (snapGrid) {
+          hoverPt = snapGrid.point;
+          snapIndicatorRef.current = snapGrid.point;
         } else {
           snapIndicatorRef.current = null;
         }
@@ -2044,27 +2608,44 @@ export default function App() {
       const { obj, startX, startY } = ds;
 
       if (mode === 'line' || mode === 'bezier') {
+        const zoom = fc.getZoom() || 1;
         let endPt = { x: worldPt.x, y: worldPt.y };
-        if (snapEnabledRef.current) {
-          const snap = findNearestEndpointSnap(
-            fc,
-            endPt,
-            [obj],
-            fc.getZoom() || 1,
-            null,
-            true
-          );
-          if (snap) {
-            endPt = snap.point;
-            snapIndicatorRef.current = snap.point;
-          } else {
-            snapIndicatorRef.current = null;
-          }
+        const snapObj = snapEnabledRef.current
+          ? findNearestEndpointSnap(fc, endPt, [obj], zoom, null, true)
+          : null;
+        const snapGrid = coordGridEnabledRef.current
+          ? findCoordGridNodeSnap(endPt, coordGridSizeRef.current, zoom)
+          : null;
+        if (snapObj && (!snapGrid || snapObj.distance <= snapGrid.distance + 2)) {
+          endPt = snapObj.point;
+          snapIndicatorRef.current = snapObj.point;
+        } else if (snapGrid) {
+          endPt = snapGrid.point;
+          snapIndicatorRef.current = snapGrid.point;
+        } else {
+          snapIndicatorRef.current = null;
         }
         obj.set({ x2: endPt.x, y2: endPt.y });
         obj.setCoords();
         fc.requestRenderAll();
         return;
+      }
+
+      let targetWorldPt = { x: worldPt.x, y: worldPt.y };
+      if (coordGridEnabledRef.current) {
+        const snapGrid = findCoordGridNodeSnap(
+          targetWorldPt,
+          coordGridSizeRef.current,
+          fc.getZoom() || 1
+        );
+        if (snapGrid) {
+          targetWorldPt = snapGrid.point;
+          snapIndicatorRef.current = snapGrid.point;
+        } else {
+          snapIndicatorRef.current = null;
+        }
+      } else {
+        snapIndicatorRef.current = null;
       }
 
       if (mode === 'arrow') {
@@ -2074,8 +2655,8 @@ export default function App() {
         const nextArrow = createArrowObject(
           startX,
           startY,
-          worldPt.x,
-          worldPt.y,
+          targetWorldPt.x,
+          targetWorldPt.y,
           st.color,
           st.width,
           dash,
@@ -2098,10 +2679,10 @@ export default function App() {
         return;
       }
 
-      const left = Math.min(startX, worldPt.x);
-      const top = Math.min(startY, worldPt.y);
-      const width = Math.max(2, Math.abs(worldPt.x - startX));
-      const height = Math.max(2, Math.abs(worldPt.y - startY));
+      const left = Math.min(startX, targetWorldPt.x);
+      const top = Math.min(startY, targetWorldPt.y);
+      const width = Math.max(2, Math.abs(targetWorldPt.x - startX));
+      const height = Math.max(2, Math.abs(targetWorldPt.y - startY));
 
       if (mode === 'ellipse') {
         obj.set({ left, top, rx: width / 2, ry: height / 2 });
@@ -2192,6 +2773,80 @@ export default function App() {
       }
 
       const mode = activeModeRef.current;
+      if (
+        mode === 'dimension' &&
+        dimensionStepRef.current?.step === 'offset' &&
+        dimensionStepRef.current.awaitCommitUp
+      ) {
+        const { p1, p2, offsetDist } = dimensionStepRef.current;
+        dimensionStepRef.current = null;
+        setDimensionStepHud('p1');
+        snapIndicatorRef.current = null;
+
+        const st = strokeRef.current;
+        const fl = fillRef.current;
+        const sw = Math.max(1, st.width);
+        const strokeRgba = applyColorOpacity(st.color, st.opacity);
+        const dash = getScaledDashArray(st.pattern, sw);
+
+        const dimGroup = createDimensionObject(
+          p1,
+          p2,
+          offsetDist,
+          strokeRgba,
+          sw,
+          dash,
+          st.doubleLine,
+          arrowVariantRef.current,
+          buildFillValue(fl),
+          {
+            strokeColorHex: st.color,
+            strokeOpacity: st.opacity,
+            strokePattern: st.pattern,
+            brushType: st.brushType || 'standard',
+            fillMeta: { ...fl },
+          }
+        );
+
+        const dx = p2.x - p1.x;
+        const dy = p2.y - p1.y;
+        const len = Math.max(1, Math.hypot(dx, dy));
+        const nx = -dy / len;
+        const ny = dx / len;
+        const dir = offsetDist >= 0 ? 1 : -1;
+        const labelPad = dir * Math.max(16, sw + 13);
+        const labelX = (p1.x + p2.x) / 2 + nx * (offsetDist + labelPad);
+        const labelY = (p1.y + p2.y) / 2 + ny * (offsetDist + labelPad);
+        let textAngle = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
+        if (textAngle > 90 && textAngle <= 270) {
+          textAngle -= 180;
+        }
+
+        const labelObj = new fabric.IText(tRef.current('dimensionDefaultLabel'), {
+          left: labelX,
+          top: labelY,
+          angle: textAngle,
+          originX: 'center',
+          originY: 'center',
+          fill: st.color,
+          fontFamily: 'Montserrat',
+          fontSize: Math.max(15, Math.min(26, Math.round(16 + sw * 0.5))),
+          isDimensionLabel: true,
+          isDimensionPlaceholder: true,
+          cornerColor: '#2563EB',
+          borderColor: '#2563EB',
+        });
+        rehydrateDimensionPlaceholderPulse(labelObj);
+        ensureTextFontLoadedAndSync(fc, labelObj);
+
+        fc.add(dimGroup);
+        fc.add(labelObj);
+        fc.requestRenderAll();
+        pushHistory();
+        trackFunction('draw_dimension', 'shapes', { arrow_variant: arrowVariantRef.current });
+        return;
+      }
+
       if (mode === 'bezier' && bezierEditRef.current?.draggingHandle) {
         const edit = bezierEditRef.current;
         const dragged = edit.draggingHandle;
@@ -2299,6 +2954,7 @@ export default function App() {
         return;
       }
 
+      snapIndicatorRef.current = null;
       if ((obj.width || 0) < 3 && (obj.height || 0) < 3 && !obj.isArrowObject && !obj.isArrowGroup) {
         fc.remove(obj);
         fc.requestRenderAll();
@@ -2353,6 +3009,9 @@ export default function App() {
     return () => {
       window.cancelAnimationFrame(rafId);
       window.removeEventListener('resize', handleResize);
+      if (typeof document !== 'undefined' && document.fonts) {
+        document.fonts.removeEventListener?.('loadingdone', onFontsReady);
+      }
       fc.dispose();
       fabricRef.current = null;
     };
@@ -2922,7 +3581,9 @@ export default function App() {
         const drag = vertexDragRef.current;
         const vpt = fc.viewportTransform || [1, 0, 0, 1, 0, 0];
         let worldPt = screenToWorld(e.clientX, e.clientY, vpt);
+        const zoom = fc.getZoom() || 1;
 
+        let snappedPt: Point2D | null = null;
         if (
           snapEnabledRef.current &&
           drag.isOpenLineEnd &&
@@ -2937,20 +3598,31 @@ export default function App() {
                 ? verts[verts.length - 1]
                 : verts[0]
               : null;
-          const match = findNearestEndpointSnap(
+          const matchObj = findNearestEndpointSnap(
             fc,
             worldPt,
             [drag.obj],
-            fc.getZoom() || 1,
+            zoom,
             selfOther,
             true
           );
-          if (match) {
-            worldPt = match.point;
-            snapIndicatorRef.current = match.point;
-          } else {
-            snapIndicatorRef.current = null;
+          const matchGrid = coordGridEnabledRef.current
+            ? findCoordGridNodeSnap(worldPt, coordGridSizeRef.current, zoom)
+            : null;
+          if (matchObj && (!matchGrid || matchObj.distance <= matchGrid.distance + 2)) {
+            snappedPt = matchObj.point;
+          } else if (matchGrid) {
+            snappedPt = matchGrid.point;
           }
+        } else if (coordGridEnabledRef.current) {
+          const matchGrid = findCoordGridNodeSnap(worldPt, coordGridSizeRef.current, zoom);
+          if (matchGrid) {
+            snappedPt = matchGrid.point;
+          }
+        }
+        if (snappedPt) {
+          worldPt = snappedPt;
+          snapIndicatorRef.current = snappedPt;
         } else {
           snapIndicatorRef.current = null;
         }
@@ -3236,11 +3908,15 @@ export default function App() {
         cloned.canvas = fc;
         cloned.forEachObject((o: any) => {
           rehydrateArtisticBrushObject(o);
+          rehydrateDimensionPlaceholderPulse(o);
+          ensureTextFontLoadedAndSync(fc, o, refreshSelectionInfo);
           fc.add(o);
         });
         cloned.setCoords();
       } else {
         rehydrateArtisticBrushObject(cloned);
+        rehydrateDimensionPlaceholderPulse(cloned);
+        ensureTextFontLoadedAndSync(fc, cloned, refreshSelectionInfo);
         fc.add(cloned);
       }
       fc.setActiveObject(cloned);
@@ -3316,6 +3992,7 @@ export default function App() {
         borderColor: '#2563EB',
       });
       fc.add(itext);
+      ensureTextFontLoadedAndSync(fc, itext, refreshSelectionInfo);
       setActivePopover(null);
       setActiveMode('select');
       fc.setActiveObject(itext);
@@ -3452,6 +4129,8 @@ export default function App() {
         enlivened.forEach((o) => {
           o.set({ left: (o.left || 0) + 24, top: (o.top || 0) + 24 });
           rehydrateArtisticBrushObject(o);
+          rehydrateDimensionPlaceholderPulse(o);
+          ensureTextFontLoadedAndSync(fc, o, refreshSelectionInfo);
           fc.add(o);
         });
         setActiveMode('select');
@@ -3506,6 +4185,7 @@ export default function App() {
 
       fc.discardActiveObject();
       fc.add(textObj);
+      ensureTextFontLoadedAndSync(fc, textObj, refreshSelectionInfo);
       setActivePopover(null);
       setActiveMode('select');
       fc.setActiveObject(textObj);
@@ -3812,8 +4492,44 @@ export default function App() {
           return;
         }
 
-        const isTextObj =
-          obj.type === 'i-text' || obj.type === 'textbox' || obj.type === 'text';
+        if (obj.isDimensionGroup) {
+          const pts = extractDimensionWorldPoints(obj);
+          if (pts) {
+            const fl = obj.fillMeta || fillRef.current;
+            const effW = Math.max(1, nextW);
+            const rgba = applyColorOpacity(nextColor, nextOp);
+            const dash = getScaledDashArray(nextPat, effW);
+            const wasActive = fc.getActiveObject() === obj;
+            const rebuilt = createDimensionObject(
+              pts.p1,
+              pts.p2,
+              pts.offsetDist,
+              rgba,
+              effW,
+              dash,
+              nextDouble,
+              obj.arrowVariant || arrowVariantRef.current,
+              buildFillValue(fl),
+              {
+                opacity: obj.opacity ?? 1,
+                strokeColorHex: nextColor,
+                strokeOpacity: nextOp,
+                strokePattern: nextPat,
+                brushType: nextBrush,
+                fillMeta: { ...fl },
+              }
+            );
+            rehydrateArtisticBrushObject(rebuilt);
+            fc.remove(obj);
+            fc.add(rebuilt);
+            if (wasActive) {
+              fc.setActiveObject(rebuilt);
+            }
+          }
+          return;
+        }
+
+        const isTextObj = isTextType(obj);
 
         obj.set({
           strokeColorHex: nextColor,
@@ -3827,6 +4543,10 @@ export default function App() {
           ...(isTextObj ? { paintFirst: 'stroke' } : {}),
           dirty: true,
         });
+
+        if (isTextObj) {
+          syncTextFontMetrics(fc, obj);
+        }
 
         if (nextBrush === 'soft') {
           obj.set({
@@ -4058,6 +4778,46 @@ export default function App() {
       if (!fc) return;
       const active = fc.getActiveObject();
       if (!active) return;
+
+      const fl = active.fillMeta || fillRef.current;
+
+      if (active.isDimensionGroup) {
+        const pts = extractDimensionWorldPoints(active);
+        if (!pts) return;
+        const sw = Math.max(1, active.strokeWidth ?? strokeRef.current.width);
+        const col = active.strokeColorHex || strokeRef.current.color;
+        const op = active.strokeOpacity ?? 1;
+        const nextDim = createDimensionObject(
+          pts.p1,
+          pts.p2,
+          pts.offsetDist,
+          applyColorOpacity(col, op),
+          sw,
+          active.strokeDashArray || null,
+          Boolean(active.doubleLine),
+          variant,
+          buildFillValue(fl),
+          {
+            selectable: true,
+            evented: true,
+            opacity: active.opacity ?? 1,
+            strokeColorHex: col,
+            strokeOpacity: op,
+            strokePattern: active.strokePattern || 'solid',
+            brushType: active.brushType || 'standard',
+            fillMeta: { ...fl },
+          }
+        );
+        rehydrateArtisticBrushObject(nextDim);
+        fc.remove(active);
+        fc.add(nextDim);
+        fc.setActiveObject(nextDim);
+        fc.requestRenderAll();
+        refreshSelectionInfo();
+        pushHistory();
+        return;
+      }
+
       const center = active.getCenterPoint();
       const len = Math.max(24, (active.width || 100) * Math.abs(active.scaleX || 1));
       const rad = ((active.angle || 0) * Math.PI) / 180;
@@ -4066,7 +4826,6 @@ export default function App() {
       const x2 = center.x + (Math.cos(rad) * len) / 2;
       const y2 = center.y + (Math.sin(rad) * len) / 2;
 
-      const fl = active.fillMeta || fillRef.current;
       const nextArrow = createArrowObject(
         x1,
         y1,
@@ -4105,7 +4864,7 @@ export default function App() {
       const fc = fabricRef.current;
       if (!fc) return;
       const active = fc.getActiveObject();
-      if (!active || (active.type !== 'i-text' && active.type !== 'text' && active.type !== 'textbox')) {
+      if (!active || !isTextType(active)) {
         return;
       }
       active.set({
@@ -4114,7 +4873,7 @@ export default function App() {
         ...(patch.fontSize !== undefined ? { fontSize: patch.fontSize } : {}),
         dirty: true,
       });
-      active.setCoords();
+      ensureTextFontLoadedAndSync(fc, active, refreshSelectionInfo);
       fc.requestRenderAll();
       refreshSelectionInfo();
       pushHistory();
@@ -4356,8 +5115,10 @@ export default function App() {
                   };
                   rehydratePhoto(obj);
                   rehydrateArtisticBrushObject(obj);
+                  rehydrateDimensionPlaceholderPulse(obj);
                 }
               });
+              syncTextFontMetrics(fc);
               fc.discardActiveObject();
               applyClipForArtboard();
               if (chosen.canvasSize) {
@@ -4466,8 +5227,10 @@ export default function App() {
             };
             rehydratePhoto(obj);
             rehydrateArtisticBrushObject(obj);
+            rehydrateDimensionPlaceholderPulse(obj);
           }
         });
+        syncTextFontMetrics(fc);
         fc.discardActiveObject();
         applyClipForArtboard();
         fitViewportToArtboard(project.canvasSize);
@@ -4641,6 +5404,76 @@ export default function App() {
         </div>
       )}
 
+      {/* Dimension Placement Step HUD */}
+      {activeMode === 'dimension' && dimensionStepHud && contourPoints.length === 0 && cornerRoundHudRatio === null && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          className={`fixed bottom-4 left-1/2 -translate-x-1/2 z-40 px-3 py-2 rounded-2xl border backdrop-blur-md flex items-center gap-2 shadow-xl max-w-[calc(100vw-32px)] ${
+            isDarkBg
+              ? 'bg-neutral-900/95 border-neutral-700 text-neutral-100'
+              : 'bg-white/95 border-slate-200 text-slate-800'
+          }`}
+        >
+          <span className="text-xs font-medium px-1 truncate">
+            {dimensionStepHud === 'p1'
+              ? t('dimensionHintP1')
+              : dimensionStepHud === 'p2'
+                ? t('dimensionHintP2')
+                : t('dimensionHintOffset')}
+          </span>
+          {dimensionStepHud !== 'p1' && (
+            <button
+              type="button"
+              onClick={() => {
+                dimensionStepRef.current = null;
+                snapIndicatorRef.current = null;
+                setDimensionStepHud('p1');
+                fabricRef.current?.requestRenderAll();
+              }}
+              className={`min-h-[32px] px-2.5 rounded-xl text-xs font-medium cursor-pointer shrink-0 ${
+                isDarkBg ? 'bg-neutral-800 hover:bg-neutral-700' : 'bg-slate-100 hover:bg-slate-200'
+              }`}
+            >
+              {t('contourCancel')}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Coordinate Snap Grid Size Slider HUD (10x10 px .. 100x100 px) */}
+      {coordGridEnabled && cornerRoundHudRatio === null && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          className={`fixed left-1/2 -translate-x-1/2 z-40 px-3.5 py-2 rounded-2xl border backdrop-blur-md flex items-center gap-3 shadow-xl max-w-[calc(100vw-28px)] ${
+            (selectedInfo && activeMode === 'select' && activePopover !== 'shapes') ||
+            contourPoints.length > 0 ||
+            (activeMode === 'dimension' && dimensionStepHud)
+              ? 'bottom-20'
+              : 'bottom-4'
+          } ${
+            isDarkBg
+              ? 'bg-neutral-900/95 border-neutral-700 text-neutral-100'
+              : 'bg-white/95 border-slate-200 text-slate-800'
+          }`}
+        >
+          <span className="text-xs font-semibold whitespace-nowrap">
+            {t('coordGridStepLabel')}: <span className="tabular-nums">{coordGridSize}×{coordGridSize} px</span>
+          </span>
+          <input
+            type="range"
+            min={10}
+            max={100}
+            step={1}
+            value={coordGridSize}
+            onChange={(e) => setCoordGridSize(Number(e.target.value))}
+            aria-label={t('coordGridStepLabel')}
+            className="w-36 sm:w-48 accent-emerald-600 cursor-pointer"
+          />
+        </div>
+      )}
+
       {/* Toast Notification */}
       {toastMessage && (
         <div className="fixed bottom-4 left-4 z-50 px-3.5 py-2 rounded-xl bg-neutral-900/90 text-white text-xs font-medium shadow-lg backdrop-blur-md pointer-events-none">
@@ -4723,6 +5556,8 @@ export default function App() {
             setSnapEnabled(next);
             setTimeout(() => applyEndpointControlsToSelection(), 0);
           }}
+          coordGridEnabled={coordGridEnabled}
+          onToggleCoordGrid={setCoordGridEnabled}
           stroke={stroke}
           onChangeStroke={setStroke}
           fill={fill}

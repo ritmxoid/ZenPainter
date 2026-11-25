@@ -321,10 +321,13 @@ function extractTextPolylines(
 ): PolylineLoop[] {
   const localW = Math.max(8, Math.ceil(obj.width || 60));
   const localH = Math.max(8, Math.ceil(obj.height || 30));
-  const padPx = 6;
+  const padPx = Math.max(36, Math.ceil((obj.fontSize || 36) * 0.75));
   const targetMaxDim = 680;
   const maxDim = Math.max(localW + padPx * 2, localH + padPx * 2);
-  const scale = Math.min(2.2, Math.max(1.2, targetMaxDim / maxDim));
+  const scale = Math.min(
+    2.2,
+    Math.min(2048 / Math.max(1, maxDim), Math.max(1.2, targetMaxDim / maxDim)),
+  );
 
   const cw = Math.max(8, Math.ceil((localW + padPx * 2) * scale));
   const ch = Math.max(8, Math.ceil((localH + padPx * 2) * scale));
@@ -553,7 +556,14 @@ function buildGeometryKey(obj: any): string {
   const h = Number(obj.height || 0).toFixed(1);
 
   if (type === 'i-text' || type === 'textbox' || type === 'text') {
-    return `${bt}|${color}|${width}|${op}|${w}x${h}|${obj.text || ''}|${obj.fontFamily || ''}|${obj.fontSize || 0}|${obj.fontWeight || ''}|${obj.fontStyle || ''}|${obj.textAlign || ''}`;
+    const fontFamily = obj.fontFamily || '';
+    const fontLoaded =
+      typeof document !== 'undefined' &&
+      typeof document.fonts?.check === 'function' &&
+      Boolean(fontFamily)
+        ? document.fonts.check(`16px "${fontFamily}"`)
+        : true;
+    return `${bt}|${color}|${width}|${op}|${w}x${h}|${obj.text || ''}|${fontFamily}|${obj.fontSize || 0}|${obj.fontWeight || ''}|${obj.fontStyle || ''}|${obj.textAlign || ''}|${obj.lineHeight || 1.16}|${obj.charSpacing || 0}|fl:${fontLoaded ? 1 : 0}`;
   }
   if (type === 'line') {
     return `${bt}|${color}|${width}|${op}|${obj.x1},${obj.y1},${obj.x2},${obj.y2}`;

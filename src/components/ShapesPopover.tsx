@@ -55,6 +55,8 @@ interface ShapesPopoverProps {
   onToggleClosedContour: (next: boolean) => void;
   snapEnabled: boolean;
   onToggleSnapEnabled: (next: boolean) => void;
+  coordGridEnabled: boolean;
+  onToggleCoordGrid: (next: boolean) => void;
   stroke: StrokeSettings;
   onChangeStroke: (next: StrokeSettings) => void;
   fill: FillSettings;
@@ -202,6 +204,8 @@ export const ShapesPopover: React.FC<ShapesPopoverProps> = ({
   onToggleClosedContour,
   snapEnabled,
   onToggleSnapEnabled,
+  coordGridEnabled,
+  onToggleCoordGrid,
   stroke,
   onChangeStroke,
   fill,
@@ -225,7 +229,7 @@ export const ShapesPopover: React.FC<ShapesPopoverProps> = ({
     activeMode === 'star' || Boolean(selectedInfo?.isPolygonMorphable)
   );
   const [arrowsExpanded, setArrowsExpanded] = useState(
-    activeMode === 'arrow' || Boolean(selectedInfo?.isArrowMorphable)
+    activeMode === 'arrow' || activeMode === 'dimension' || Boolean(selectedInfo?.isArrowMorphable)
   );
   const patternLongPressTimerRef = useRef<number | null>(null);
   const patternLongPressTriggeredRef = useRef(false);
@@ -311,15 +315,16 @@ export const ShapesPopover: React.FC<ShapesPopoverProps> = ({
         }
       : rectGrid;
 
-  const modeOptions: Array<{
-    id: DrawMode;
-    labelKey: TranslationKey;
-    icon: React.ReactNode;
-  }> = [
-    { id: 'select', labelKey: 'modeSelect', icon: <MousePointer2 className="w-4 h-4" /> },
-    { id: 'brush', labelKey: 'modeBrush', icon: <Pencil className="w-4 h-4" /> },
-    { id: 'line', labelKey: 'modeLine', icon: <Minus className="w-4 h-4" /> },
+  type ToolGridItem =
+    | { kind: 'mode'; id: DrawMode; labelKey: TranslationKey; icon: React.ReactNode }
+    | { kind: 'coordGrid'; id: 'coordGrid'; labelKey: TranslationKey; icon: React.ReactNode };
+
+  const modeOptions: ToolGridItem[] = [
+    { kind: 'mode', id: 'select', labelKey: 'modeSelect', icon: <MousePointer2 className="w-4 h-4" /> },
+    { kind: 'mode', id: 'brush', labelKey: 'modeBrush', icon: <Pencil className="w-4 h-4" /> },
+    { kind: 'mode', id: 'line', labelKey: 'modeLine', icon: <Minus className="w-4 h-4" /> },
     {
+      kind: 'mode',
       id: 'polyline',
       labelKey: 'modePolyline',
       icon: (
@@ -332,9 +337,10 @@ export const ShapesPopover: React.FC<ShapesPopoverProps> = ({
         </svg>
       ),
     },
-    { id: 'bezier', labelKey: 'modeBezier', icon: <Spline className="w-4 h-4" /> },
-    { id: 'ellipse', labelKey: 'modeEllipse', icon: <Circle className="w-4 h-4" /> },
+    { kind: 'mode', id: 'bezier', labelKey: 'modeBezier', icon: <Spline className="w-4 h-4" /> },
+    { kind: 'mode', id: 'ellipse', labelKey: 'modeEllipse', icon: <Circle className="w-4 h-4" /> },
     {
+      kind: 'mode',
       id: 'rect',
       labelKey:
         (activeMode === 'rect' || (isEditingSelection && selectedInfo?.isRectEditable)) &&
@@ -347,8 +353,9 @@ export const ShapesPopover: React.FC<ShapesPopoverProps> = ({
         <Square className="w-4 h-4" />
       ),
     },
-    { id: 'triangle', labelKey: 'modeTriangle', icon: <Triangle className="w-4 h-4" /> },
+    { kind: 'mode', id: 'triangle', labelKey: 'modeTriangle', icon: <Triangle className="w-4 h-4" /> },
     {
+      kind: 'mode',
       id: 'star',
       labelKey:
         activeMode === 'star' || (isEditingSelection && selectedInfo?.isPolygonMorphable)
@@ -357,12 +364,42 @@ export const ShapesPopover: React.FC<ShapesPopoverProps> = ({
       icon: <PolygonMiniIcon variant={activePolyId} />,
     },
     {
+      kind: 'mode',
       id: 'arrow',
       labelKey:
-        activeMode === 'arrow' || (isEditingSelection && selectedInfo?.isArrowMorphable)
+        activeMode === 'arrow' ||
+        (isEditingSelection && selectedInfo?.isArrowMorphable && !selectedInfo?.isDimension)
           ? activeArrowMeta.labelKey
           : 'modeArrow',
       icon: <ArrowMiniIcon variant={activeArrowId} />,
+    },
+    {
+      kind: 'coordGrid',
+      id: 'coordGrid',
+      labelKey: 'modeCoordGrid',
+      icon: (
+        <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M3 9h18M3 15h18M9 3v18M15 3v18" opacity="0.6" />
+          <circle cx="9" cy="9" r="1.5" fill="currentColor" stroke="none" />
+          <circle cx="15" cy="9" r="1.5" fill="currentColor" stroke="none" />
+          <circle cx="9" cy="15" r="1.5" fill="currentColor" stroke="none" />
+          <circle cx="15" cy="15" r="1.5" fill="currentColor" stroke="none" />
+        </svg>
+      ),
+    },
+    {
+      kind: 'mode',
+      id: 'dimension',
+      labelKey: 'modeDimension',
+      icon: (
+        <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <line x1="4" y1="6" x2="4" y2="18" />
+          <line x1="20" y1="6" x2="20" y2="18" />
+          <line x1="6" y1="12" x2="18" y2="12" />
+          <polyline points="8.5 9 4.5 12 8.5 15" />
+          <polyline points="15.5 9 19.5 12 15.5 15" />
+        </svg>
+      ),
     },
   ];
 
@@ -484,6 +521,7 @@ export const ShapesPopover: React.FC<ShapesPopoverProps> = ({
     activeMode === 'polyline' ||
     activeMode === 'bezier' ||
     activeMode === 'brush' ||
+    activeMode === 'dimension' ||
     activeMode === 'select';
   const isFilledArrowActive =
     (activeMode === 'arrow' &&
@@ -563,16 +601,41 @@ export const ShapesPopover: React.FC<ShapesPopoverProps> = ({
           <div className={`text-xs font-medium mb-2 ${mutedText}`}>{t('sectionMode')}</div>
           <div className="grid grid-cols-3 gap-1.5">
             {modeOptions.map((item) => {
+              if (item.kind === 'coordGrid') {
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      const nextVal = !coordGridEnabled;
+                      trackFunction('toggle_coord_grid', 'tools', { enabled: nextVal });
+                      onToggleCoordGrid(nextVal);
+                    }}
+                    className={`relative min-h-[44px] px-2 py-1.5 rounded-xl flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                      coordGridEnabled
+                        ? 'bg-emerald-600 text-white shadow-sm'
+                        : isDarkBg
+                          ? 'bg-neutral-800/70 text-neutral-200 hover:bg-neutral-700'
+                          : 'bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {item.icon}
+                    <span className="truncate max-w-full leading-tight">{t(item.labelKey)}</span>
+                  </button>
+                );
+              }
+
               const active = activeMode === item.id;
               const isRectItem = item.id === 'rect';
               const isStarItem = item.id === 'star';
               const isArrowItem = item.id === 'arrow';
-              const hasSubMenu = isRectItem || isStarItem || isArrowItem;
+              const isDimensionItem = item.id === 'dimension';
+              const hasSubMenu = isRectItem || isStarItem || isArrowItem || isDimensionItem;
               const isExpanded = isRectItem
                 ? rectExpanded
                 : isStarItem
                   ? polygonsExpanded
-                  : isArrowItem
+                  : isArrowItem || isDimensionItem
                     ? arrowsExpanded
                     : false;
 
@@ -593,7 +656,7 @@ export const ShapesPopover: React.FC<ShapesPopoverProps> = ({
                   });
                   setRectExpanded(false);
                   setArrowsExpanded(false);
-                } else if (isArrowItem) {
+                } else if (isArrowItem || isDimensionItem) {
                   setArrowsExpanded((prev) => {
                     const next = !prev;
                     trackFunction('toggle_shape_submenu', 'tools', { submenu: source, is_open: next });
@@ -644,6 +707,20 @@ export const ShapesPopover: React.FC<ShapesPopoverProps> = ({
                         toggleSubMenu('arrows');
                       } else if (activeMode !== 'arrow') {
                         onSelectMode('arrow');
+                        setArrowsExpanded(true);
+                        setRectExpanded(false);
+                        setPolygonsExpanded(false);
+                      } else {
+                        toggleSubMenu('arrows');
+                      }
+                    } else if (isDimensionItem) {
+                      if (stroke.width === 0) {
+                        onChangeStroke({ ...stroke, width: 2 });
+                      }
+                      if (isEditingSelection && selectedInfo?.isArrowMorphable) {
+                        toggleSubMenu('arrows');
+                      } else if (activeMode !== 'dimension') {
+                        onSelectMode('dimension');
                         setArrowsExpanded(true);
                         setRectExpanded(false);
                         setPolygonsExpanded(false);
@@ -931,7 +1008,8 @@ export const ShapesPopover: React.FC<ShapesPopoverProps> = ({
                   const selected =
                     isEditingSelection && selectedInfo?.isArrowMorphable
                       ? selectedInfo.arrowVariant === variant.id
-                      : activeMode === 'arrow' && arrowVariant === variant.id;
+                      : (activeMode === 'arrow' || activeMode === 'dimension') &&
+                        arrowVariant === variant.id;
                   return (
                     <button
                       key={variant.id}
@@ -953,7 +1031,9 @@ export const ShapesPopover: React.FC<ShapesPopoverProps> = ({
                           onMorphSelectedArrow(variant.id);
                         } else {
                           trackFunction('select_arrow_variant', 'tools', { variant: variant.id });
-                          onSelectMode('arrow');
+                          if (activeMode !== 'dimension') {
+                            onSelectMode('arrow');
+                          }
                         }
                       }}
                       title={t(variant.labelKey)}

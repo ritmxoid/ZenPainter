@@ -1632,6 +1632,291 @@ export function createArrowObject(
   });
 }
 
+export function createDimensionObject(
+  p1: { x: number; y: number },
+  p2: { x: number; y: number },
+  offsetDist: number,
+  strokeColor: string,
+  strokeWidth: number,
+  dashArray: number[] | null,
+  doubleLine = false,
+  variant: ArrowVariant = 'double',
+  fillValue?: any,
+  extraProps: Record<string, any> = {}
+): any {
+  const fabric = getFabric();
+  const dx = p2.x - p1.x;
+  const dy = p2.y - p1.y;
+  const length = Math.max(4, Math.hypot(dx, dy));
+  const halfL = length / 2;
+  const angleRad = Math.atan2(dy, dx);
+  const angleDeg = (angleRad * 180) / Math.PI;
+  const mx = (p1.x + p2.x) / 2;
+  const my = (p1.y + p2.y) / 2;
+
+  const sw = Math.max(1, strokeWidth);
+  const absOff = Math.abs(offsetDist);
+  const dir = offsetDist >= 0 ? 1 : -1;
+  const overshoot = Math.max(8, sw * 1.8 + 5);
+  const tickSw = Math.max(1, sw * 0.8);
+
+  const children: any[] = [];
+
+  // Extension / witness lines (засечки) at P1 and P2
+  if (absOff > 4) {
+    const gap = Math.min(4, absOff * 0.25) * dir;
+    const endV = offsetDist + dir * overshoot;
+    [-halfL, halfL].forEach((ux) => {
+      children.push(
+        new fabric.Line([ux, gap, ux, endV], {
+          originX: 'center',
+          originY: 'center',
+          left: ux,
+          top: (gap + endV) / 2,
+          stroke: strokeColor,
+          strokeWidth: tickSw,
+          strokeUniform: true,
+          strokeLineCap: 'round',
+        })
+      );
+    });
+  } else {
+    const endA = offsetDist - overshoot;
+    const endB = offsetDist + overshoot;
+    [-halfL, halfL].forEach((ux) => {
+      children.push(
+        new fabric.Line([ux, endA, ux, endB], {
+          originX: 'center',
+          originY: 'center',
+          left: ux,
+          top: offsetDist,
+          stroke: strokeColor,
+          strokeWidth: tickSw,
+          strokeUniform: true,
+          strokeLineCap: 'round',
+        })
+      );
+    });
+  }
+
+  // Main dimension bar along y = offsetDist according to selected arrowVariant
+  if (variant === 'filled' || variant === 'filledDouble') {
+    const pts = buildBlockArrowPoints(variant, length, sw).map((pt) => ({
+      x: pt.x,
+      y: pt.y + offsetDist,
+    }));
+    const poly = new fabric.Polygon(pts, {
+      fill: fillValue && fillValue !== 'transparent' ? fillValue : strokeColor,
+      stroke: strokeColor,
+      strokeWidth: sw,
+      strokeDashArray: dashArray || undefined,
+      doubleLine,
+      strokeUniform: true,
+      strokeLineJoin: 'round',
+      originX: 'center',
+      originY: 'center',
+      left: 0,
+      top: offsetDist,
+    });
+    children.push(poly);
+  } else {
+    const isTwoEnded = variant === 'double' || variant === 'openDouble';
+    const headLength = Math.min(
+      Math.max(11, sw * 2.2 + 7),
+      Math.max(9, length * (isTwoEnded ? 0.34 : 0.45))
+    );
+    const headWidth = headLength * 0.85;
+    const halfHeadW = headWidth / 2;
+    const isOpenHead = variant === 'open' || variant === 'openDouble';
+    const shortenHead = isOpenHead
+      ? Math.min(sw * 0.25, 2)
+      : Math.min(headLength * 0.62, length * 0.45);
+
+    let shaftX1 = -halfL;
+    let shaftX2 = halfL - shortenHead;
+
+    if (variant === 'double' || variant === 'openDouble') {
+      shaftX1 = -halfL + shortenHead;
+      shaftX2 = halfL - shortenHead;
+    } else if (variant === 'circleTail') {
+      const dotR = Math.min(Math.max(4, sw * 1.15 + 2.5), length * 0.16);
+      shaftX1 = -halfL + dotR;
+    }
+
+    if (shaftX2 < shaftX1) {
+      const mid = (shaftX1 + shaftX2) / 2;
+      shaftX1 = mid - 0.5;
+      shaftX2 = mid + 0.5;
+    }
+
+    children.push(
+      new fabric.Line([shaftX1, offsetDist, shaftX2, offsetDist], {
+        originX: 'center',
+        originY: 'center',
+        left: (shaftX1 + shaftX2) / 2,
+        top: offsetDist,
+        stroke: strokeColor,
+        strokeWidth: sw,
+        strokeDashArray: dashArray || undefined,
+        strokeLineCap: isOpenHead ? 'round' : 'butt',
+        strokeUniform: true,
+        doubleLine,
+      })
+    );
+
+    const makeFilledHead = (tipX: number, baseX: number) =>
+      new fabric.Polygon(
+        [
+          { x: baseX, y: offsetDist - halfHeadW },
+          { x: tipX, y: offsetDist },
+          { x: baseX, y: offsetDist + halfHeadW },
+        ],
+        {
+          originX: 'center',
+          originY: 'center',
+          left: (tipX + baseX) / 2,
+          top: offsetDist,
+          fill: strokeColor,
+          stroke: null,
+          strokeWidth: 0,
+        }
+      );
+
+    const makeOpenHead = (tipX: number, backX: number) =>
+      new fabric.Polyline(
+        [
+          { x: backX, y: offsetDist - halfHeadW },
+          { x: tipX, y: offsetDist },
+          { x: backX, y: offsetDist + halfHeadW },
+        ],
+        {
+          originX: 'center',
+          originY: 'center',
+          left: (tipX + backX) / 2,
+          top: offsetDist,
+          fill: 'transparent',
+          stroke: strokeColor,
+          strokeWidth: sw,
+          strokeUniform: true,
+          strokeLineCap: 'round',
+          strokeLineJoin: 'round',
+        }
+      );
+
+    if (variant === 'open' || variant === 'openDouble') {
+      children.push(makeOpenHead(halfL, halfL - headLength));
+      if (variant === 'openDouble') {
+        children.push(makeOpenHead(-halfL, -halfL + headLength));
+      }
+    } else {
+      children.push(makeFilledHead(halfL, halfL - headLength));
+      if (variant === 'double') {
+        children.push(makeFilledHead(-halfL, -halfL + headLength));
+      }
+    }
+
+    if (variant === 'circleTail') {
+      const dotR = Math.min(Math.max(4, sw * 1.15 + 2.5), length * 0.16);
+      children.push(
+        new fabric.Circle({
+          radius: dotR,
+          originX: 'center',
+          originY: 'center',
+          left: -halfL + dotR,
+          top: offsetDist,
+          fill: strokeColor,
+          stroke: null,
+          strokeWidth: 0,
+        })
+      );
+    } else if (variant === 'barTail') {
+      const barHalfH = Math.max(7, halfHeadW * 0.95);
+      children.push(
+        new fabric.Line([-halfL, offsetDist - barHalfH, -halfL, offsetDist + barHalfH], {
+          originX: 'center',
+          originY: 'center',
+          left: -halfL,
+          top: offsetDist,
+          stroke: strokeColor,
+          strokeWidth: Math.max(sw * 1.25, sw + 1),
+          strokeUniform: true,
+          strokeLineCap: 'round',
+        })
+      );
+    }
+  }
+
+  const grp = new fabric.Group(children, {
+    originX: 'center',
+    originY: 'center',
+  });
+
+  const shiftX = grp.left || 0;
+  const shiftY = grp.top || 0;
+  const cos = Math.cos(angleRad);
+  const sin = Math.sin(angleRad);
+  const worldCx = mx + shiftX * cos - shiftY * sin;
+  const worldCy = my + shiftX * sin + shiftY * cos;
+
+  grp.set({
+    left: worldCx,
+    top: worldCy,
+    angle: angleDeg,
+    selectable: true,
+    evented: true,
+    strokeUniform: true,
+    perPixelTargetFind: false,
+    targetFindTolerance: 16,
+    isDimensionGroup: true,
+    isArrowObject: true,
+    arrowVariant: variant,
+    doubleLine,
+    dimensionLocalP1: { x: -halfL - shiftX, y: -shiftY },
+    dimensionLocalP2: { x: halfL - shiftX, y: -shiftY },
+    dimensionLocalD1: { x: -halfL - shiftX, y: offsetDist - shiftY },
+    cornerColor: '#2563EB',
+    borderColor: '#2563EB',
+    ...extraProps,
+  });
+  grp.setCoords();
+  return grp;
+}
+
+export function extractDimensionWorldPoints(grp: any): {
+  p1: { x: number; y: number };
+  p2: { x: number; y: number };
+  offsetDist: number;
+} | null {
+  const fabric = getFabric();
+  if (!fabric || !grp || !grp.dimensionLocalP1 || !grp.dimensionLocalP2 || !grp.dimensionLocalD1) {
+    return null;
+  }
+  const mat = grp.calcTransformMatrix();
+  const wp1 = fabric.util.transformPoint(
+    new fabric.Point(grp.dimensionLocalP1.x, grp.dimensionLocalP1.y),
+    mat
+  );
+  const wp2 = fabric.util.transformPoint(
+    new fabric.Point(grp.dimensionLocalP2.x, grp.dimensionLocalP2.y),
+    mat
+  );
+  const wd1 = fabric.util.transformPoint(
+    new fabric.Point(grp.dimensionLocalD1.x, grp.dimensionLocalD1.y),
+    mat
+  );
+  const dx = wp2.x - wp1.x;
+  const dy = wp2.y - wp1.y;
+  const len = Math.max(1, Math.hypot(dx, dy));
+  const nx = -dy / len;
+  const ny = dx / len;
+  const offsetDist = (wd1.x - wp1.x) * nx + (wd1.y - wp1.y) * ny;
+  return {
+    p1: { x: wp1.x, y: wp1.y },
+    p2: { x: wp2.x, y: wp2.y },
+    offsetDist,
+  };
+}
+
 let doubleStrokeCanvas: HTMLCanvasElement | null = null;
 let doubleHookInstalled = false;
 
@@ -2353,76 +2638,81 @@ export function exportCanvasImage(
   const trimmedBounds =
     exportScope === 'artwork' ? getArtworkWorldBounds(fabricCanvas) : null;
 
-  if (trimmedBounds) {
-    const maxDim = Math.max(trimmedBounds.width, trimmedBounds.height, 1);
-    const multiplier = Math.min(2, Math.max(1, 4096 / maxDim));
-    outCanvas.width = Math.round(trimmedBounds.width * multiplier);
-    outCanvas.height = Math.round(trimmedBounds.height * multiplier);
+  fabricCanvas._isExportingCanvas = true;
+  try {
+    if (trimmedBounds) {
+      const maxDim = Math.max(trimmedBounds.width, trimmedBounds.height, 1);
+      const multiplier = Math.min(2, Math.max(1, 4096 / maxDim));
+      outCanvas.width = Math.round(trimmedBounds.width * multiplier);
+      outCanvas.height = Math.round(trimmedBounds.height * multiplier);
 
-    ctx.save();
-    ctx.scale(multiplier, multiplier);
-    ctx.clearRect(0, 0, trimmedBounds.width, trimmedBounds.height);
-    paintBackgroundRegion(
-      ctx,
-      bg,
-      [1, 0, 0, 1, -trimmedBounds.left, -trimmedBounds.top],
-      trimmedBounds.width,
-      trimmedBounds.height,
-      format === 'jpg'
-    );
-    ctx.restore();
+      ctx.save();
+      ctx.scale(multiplier, multiplier);
+      ctx.clearRect(0, 0, trimmedBounds.width, trimmedBounds.height);
+      paintBackgroundRegion(
+        ctx,
+        bg,
+        [1, 0, 0, 1, -trimmedBounds.left, -trimmedBounds.top],
+        trimmedBounds.width,
+        trimmedBounds.height,
+        format === 'jpg'
+      );
+      ctx.restore();
 
-    const savedVpt = fabricCanvas.viewportTransform
-      ? [...fabricCanvas.viewportTransform]
-      : [1, 0, 0, 1, 0, 0];
-    fabricCanvas.viewportTransform = [1, 0, 0, 1, 0, 0];
-    const fabricEl = fabricCanvas.toCanvasElement(multiplier, trimmedBounds);
-    fabricCanvas.viewportTransform = savedVpt;
-    ctx.drawImage(fabricEl, 0, 0);
-  } else if (canvasSize && canvasSize.preset !== 'fullscreen' && artboardCenter) {
-    const artboard = getArtboardWorldRect(artboardCenter, canvasSize);
-    outCanvas.width = Math.max(1, Math.round(canvasSize.width));
-    outCanvas.height = Math.max(1, Math.round(canvasSize.height));
+      const savedVpt = fabricCanvas.viewportTransform
+        ? [...fabricCanvas.viewportTransform]
+        : [1, 0, 0, 1, 0, 0];
+      fabricCanvas.viewportTransform = [1, 0, 0, 1, 0, 0];
+      const fabricEl = fabricCanvas.toCanvasElement(multiplier, trimmedBounds);
+      fabricCanvas.viewportTransform = savedVpt;
+      ctx.drawImage(fabricEl, 0, 0);
+    } else if (canvasSize && canvasSize.preset !== 'fullscreen' && artboardCenter) {
+      const artboard = getArtboardWorldRect(artboardCenter, canvasSize);
+      outCanvas.width = Math.max(1, Math.round(canvasSize.width));
+      outCanvas.height = Math.max(1, Math.round(canvasSize.height));
 
-    ctx.clearRect(0, 0, outCanvas.width, outCanvas.height);
-    paintBackgroundRegion(
-      ctx,
-      bg,
-      [1, 0, 0, 1, 0, 0],
-      outCanvas.width,
-      outCanvas.height,
-      format === 'jpg'
-    );
+      ctx.clearRect(0, 0, outCanvas.width, outCanvas.height);
+      paintBackgroundRegion(
+        ctx,
+        bg,
+        [1, 0, 0, 1, 0, 0],
+        outCanvas.width,
+        outCanvas.height,
+        format === 'jpg'
+      );
 
-    const savedVpt = fabricCanvas.viewportTransform
-      ? [...fabricCanvas.viewportTransform]
-      : [1, 0, 0, 1, 0, 0];
-    fabricCanvas.viewportTransform = [1, 0, 0, 1, 0, 0];
-    const fabricEl = fabricCanvas.toCanvasElement(1, artboard);
-    fabricCanvas.viewportTransform = savedVpt;
-    ctx.drawImage(fabricEl, 0, 0);
-  } else {
-    const multiplier = 2;
-    const width = fabricCanvas.getWidth();
-    const height = fabricCanvas.getHeight();
-    outCanvas.width = Math.round(width * multiplier);
-    outCanvas.height = Math.round(height * multiplier);
+      const savedVpt = fabricCanvas.viewportTransform
+        ? [...fabricCanvas.viewportTransform]
+        : [1, 0, 0, 1, 0, 0];
+      fabricCanvas.viewportTransform = [1, 0, 0, 1, 0, 0];
+      const fabricEl = fabricCanvas.toCanvasElement(1, artboard);
+      fabricCanvas.viewportTransform = savedVpt;
+      ctx.drawImage(fabricEl, 0, 0);
+    } else {
+      const multiplier = 2;
+      const width = fabricCanvas.getWidth();
+      const height = fabricCanvas.getHeight();
+      outCanvas.width = Math.round(width * multiplier);
+      outCanvas.height = Math.round(height * multiplier);
 
-    ctx.save();
-    ctx.scale(multiplier, multiplier);
-    ctx.clearRect(0, 0, width, height);
-    paintBackgroundRegion(
-      ctx,
-      bg,
-      fabricCanvas.viewportTransform || [1, 0, 0, 1, 0, 0],
-      width,
-      height,
-      format === 'jpg'
-    );
-    ctx.restore();
+      ctx.save();
+      ctx.scale(multiplier, multiplier);
+      ctx.clearRect(0, 0, width, height);
+      paintBackgroundRegion(
+        ctx,
+        bg,
+        fabricCanvas.viewportTransform || [1, 0, 0, 1, 0, 0],
+        width,
+        height,
+        format === 'jpg'
+      );
+      ctx.restore();
 
-    const fabricEl = fabricCanvas.toCanvasElement(multiplier);
-    ctx.drawImage(fabricEl, 0, 0);
+      const fabricEl = fabricCanvas.toCanvasElement(multiplier);
+      ctx.drawImage(fabricEl, 0, 0);
+    }
+  } finally {
+    fabricCanvas._isExportingCanvas = false;
   }
 
   if (prevActive) {

@@ -50,6 +50,7 @@ export function isMergeableOpenLine(obj: any): boolean {
     obj.isEraserPath ||
     obj.isArrowGroup ||
     obj.isArrowObject ||
+    obj.isDimensionGroup ||
     obj.isStampGroup ||
     obj.isSprayGroup
   ) {
@@ -194,6 +195,7 @@ export function isObjectVertexEditable(obj: any): boolean {
     obj.isEraserPath ||
     obj.isArrowGroup ||
     obj.isArrowObject ||
+    obj.isDimensionGroup ||
     obj.isStampGroup ||
     obj.isSprayGroup ||
     obj.isGridRect ||
@@ -1192,3 +1194,120 @@ export function detachEndpointControls(obj: any): void {
   obj.controls = fabric.Object.prototype.controls;
   obj.setCoords();
 }
+
+export function findCoordGridNodeSnap(
+  worldPt: Point2D,
+  gridSize: number,
+  zoom = 1
+): { point: Point2D; distance: number } | null {
+  const step = Math.max(10, Math.min(100, gridSize || 25));
+  const gx = Math.round(worldPt.x / step) * step;
+  const gy = Math.round(worldPt.y / step) * step;
+  const dist = Math.hypot(worldPt.x - gx, worldPt.y - gy);
+  const threshold = Math.min(step * 0.46, 13 / Math.max(0.25, zoom));
+  if (dist <= threshold) {
+    return { point: { x: gx, y: gy }, distance: dist };
+  }
+  return null;
+}
+
+export function findNearestObjectVertexSnap(
+  fc: any,
+  worldPt: Point2D,
+  excludeObjs: any[] = [],
+  zoom = 1
+): { point: Point2D; distance: number } | null {
+  const fabric = getFabric();
+  if (!fc || !fabric) return null;
+
+  const threshold = 16 / Math.max(0.25, zoom);
+  let bestPt: Point2D | null = null;
+  let bestDist = threshold;
+
+  const checkPt = (pt: Point2D | null | undefined) => {
+    if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return;
+    const d = Math.hypot(worldPt.x - pt.x, worldPt.y - pt.y);
+    if (d < bestDist) {
+      bestDist = d;
+      bestPt = pt;
+    }
+  };
+
+  fc.getObjects().forEach((obj: any) => {
+    if (
+      !obj ||
+      obj.excludeFromExport ||
+      obj.isEraserPath ||
+      excludeObjs.includes(obj)
+    ) {
+      return;
+    }
+
+    if (isMergeableOpenLine(obj)) {
+      const eps = getObjectWorldEndpoints(obj);
+      if (eps) {
+        checkPt(eps.start);
+        checkPt(eps.end);
+      }
+      if (obj.type === 'path') {
+        getObjectEditableWorldVertices(obj).forEach(checkPt);
+      }
+      return;
+    }
+
+    if (isObjectVertexEditable(obj)) {
+      getObjectEditableWorldVertices(obj).forEach(checkPt);
+      return;
+    }
+
+    if (obj.isDimensionGroup && obj.dimensionLocalP1 && obj.dimensionLocalP2) {
+      const mat = obj.calcTransformMatrix();
+      const wp1 = fabric.util.transformPoint(
+        new fabric.Point(obj.dimensionLocalP1.x, obj.dimensionLocalP1.y),
+        mat
+      );
+      const wp2 = fabric.util.transformPoint(
+        new fabric.Point(obj.dimensionLocalP2.x, obj.dimensionLocalP2.y),
+        mat
+      );
+      checkPt({ x: wp1.x, y: wp1.y });
+      checkPt({ x: wp2.x, y: wp2.y });
+      return;
+    }
+
+    if (obj.isGridRect) {
+      const mat = obj.calcTransformMatrix();
+      const hw = (obj.width || 0) / 2;
+      const hh = (obj.height || 0) / 2;
+      [
+        [-hw, -hh],
+        [hw, -hh],
+        [hw, hh],
+        [-hw, hh],
+      ].forEach(([lx, ly]) => {
+        const p = fabric.util.transformPoint(new fabric.Point(lx, ly), mat);
+        checkPt({ x: p.x, y: p.y });
+      });
+      return;
+    }
+
+    if (obj.type === 'ellipse' || obj.type === 'circle') {
+      const mat = obj.calcTransformMatrix();
+      const rx = obj.type === 'circle' ? obj.radius || (obj.width || 0) / 2 : obj.rx || (obj.width || 0) / 2;
+      const ry = obj.type === 'circle' ? obj.radius || (obj.height || 0) / 2 : obj.ry || (obj.height || 0) / 2;
+      [
+        [0, 0],
+        [rx, 0],
+        [-rx, 0],
+        [0, ry],
+        [0, -ry],
+      ].forEach(([lx, ly]) => {
+        const p = fabric.util.transformPoint(new fabric.Point(lx, ly), mat);
+        checkPt({ x: p.x, y: p.y });
+      });
+    }
+  });
+
+  return bestPt ? { point: bestPt, distance: bestDist } : null;
+}
+

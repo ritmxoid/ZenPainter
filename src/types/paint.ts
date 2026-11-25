@@ -10,6 +10,7 @@ export type DrawMode =
   | 'triangle'
   | 'star'
   | 'arrow'
+  | 'dimension'
   | 'eraser';
 
 export type LinePattern = 'solid' | 'dashed' | 'dotted' | 'dashdot';
@@ -176,6 +177,7 @@ export interface SelectedObjectInfo {
   gridCols?: number;
   isArrowMorphable?: boolean;
   arrowVariant?: ArrowVariant;
+  isDimension?: boolean;
   selectionCount?: number;
   fill: FillSettings;
   opacity: number;
